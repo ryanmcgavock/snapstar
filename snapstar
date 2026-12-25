@@ -345,6 +345,73 @@ def star_path(cr, x, y, r):
     cr.close_path()
 
 
+# Line icons on a 16 x 16 grid: "box" x y w h, "ring" x y r, "dot" x y r, "star" x y r,
+# and "line" x y x y ...
+ICONS = {
+    "open": [("line", 2, 12.5, 2, 4, 6, 4, 7.5, 5.5, 14, 5.5, 14, 12.5, 2, 12.5)],
+    "grid": [("box", 2, 2, 5, 5), ("box", 9, 2, 5, 5), ("box", 2, 9, 5, 5), ("box", 9, 9, 5, 5)],
+    "single": [("box", 1.5, 3, 13, 10), ("line", 4, 10.5, 7, 7.5, 9, 9.5, 10.5, 8.5, 12, 10.5),
+               ("dot", 11, 6, 1)],
+    "film": [("box", 2, 2, 12, 7.5), ("dot", 3.5, 13, 1.2), ("dot", 8, 13, 1.2), ("dot", 12.5, 13, 1.2)],
+    "pair": [("box", 1.5, 3.5, 5.5, 9), ("box", 9, 3.5, 5.5, 9)],
+    "quad": [("box", 1.5, 2, 13, 12), ("line", 8, 2, 8, 14), ("line", 1.5, 8, 14.5, 8)],
+    "zoom": [("ring", 7, 7, 4.5), ("line", 10.5, 10.5, 14, 14), ("line", 5, 7, 9, 7), ("line", 7, 5, 7, 9)],
+    "full": [("line", 2, 6, 2, 2, 6, 2), ("line", 10, 2, 14, 2, 14, 6),
+             ("line", 14, 10, 14, 14, 10, 14), ("line", 6, 14, 2, 14, 2, 10)],
+    "hide": [("line", 1.5, 8, 4.5, 4.8, 8, 3.8, 11.5, 4.8, 14.5, 8, 11.5, 11.2, 8, 12.2, 4.5, 11.2, 1.5, 8),
+             ("dot", 8, 8, 1.8)],
+    "advance": [("line", 3, 4, 7, 8, 3, 12), ("line", 9, 4, 13, 8, 9, 12)],
+    "all": [("box", 4.5, 4.5, 9.5, 9.5), ("line", 2, 11, 2, 2, 11, 2)],
+    "stars": [("star", 8, 8.5, 7)],
+    "unrated": [("ring", 8, 8, 5.5), ("dot", 8, 8, 1.2)],
+    "rejected": [("line", 4, 4, 12, 12), ("line", 12, 4, 4, 12)],
+    "smaller": [("line", 4, 8, 12, 8)],
+    "larger": [("line", 4, 8, 12, 8), ("line", 8, 4, 8, 12)],
+    "undo": [("line", 6, 2.5, 2.5, 6, 6, 9.5), ("line", 2.5, 6, 10, 6, 12.5, 7, 13.5, 9.5, 12.5, 12, 10, 13, 6, 13)],
+    "picks": [("line", 8, 13.5, 2.5, 8, 2, 5.5, 3.5, 3.3, 6, 3.2, 8, 5.2, 10, 3.2, 12.5, 3.3, 14, 5.5,
+               13.5, 8, 8, 13.5)],
+    "keys": [("box", 1, 3.5, 14, 9), ("dot", 4.5, 6.7, 0.9), ("dot", 8, 6.7, 0.9), ("dot", 11.5, 6.7, 0.9),
+             ("line", 5, 9.8, 11, 9.8)],
+}
+
+
+class Icon(Gtk.DrawingArea):
+    """One of ICONS, in the text colour of whatever it sits in."""
+
+    def __init__(self, name):
+        super().__init__(valign=Gtk.Align.CENTER)
+        self.set_size_request(14, 14)
+        self.name = name
+        self.connect("draw", self.paint)
+
+    def paint(self, _widget, cr):
+        style = self.get_style_context()
+        Gdk.cairo_set_source_rgba(cr, style.get_color(style.get_state()))
+        cr.scale(14 / 16, 14 / 16)
+        cr.set_line_width(1.4)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        for kind, *n in ICONS[self.name]:
+            cr.new_path()
+            if kind == "box":
+                x, y, w, h = n
+                for cx, cy, a in ((x + w - 1.5, y + 1.5, -90), (x + w - 1.5, y + h - 1.5, 0),
+                                  (x + 1.5, y + h - 1.5, 90), (x + 1.5, y + 1.5, 180)):
+                    cr.arc(cx, cy, 1.5, math.radians(a), math.radians(a + 90))
+                cr.close_path()
+            elif kind == "line":
+                for x, y in zip(n[::2], n[1::2]):
+                    cr.line_to(x, y)
+            elif kind == "star":
+                star_path(cr, *n)
+            else:
+                cr.arc(*n, 0, 2 * math.pi)
+            if kind == "dot":
+                cr.fill()
+            else:
+                cr.stroke()
+
+
 class Window(Gtk.Window):
     def __init__(self, folder):
         super().__init__(title="snapstar")
@@ -394,8 +461,16 @@ class Window(Gtk.Window):
             (self.bar.pack_end if end else self.bar.pack_start)(widget, False, False, 0)
             return widget
 
-        def button(label, tip, action, end=False):
-            widget = add(Gtk.Button(label=label), tip, end)
+        def labelled(icon, text):
+            row = Gtk.Box(spacing=6)
+            row.pack_start(Icon(icon), False, False, 0)
+            if text:
+                row.pack_start(Gtk.Label(label=text), False, False, 0)
+            return row
+
+        def button(icon, text, tip, action, end=False):
+            widget = add(Gtk.Button(), tip, end)
+            widget.add(labelled(icon, text))
             widget.connect("clicked", lambda _: self.act(action))
 
         def menu(tip, entries):
@@ -404,10 +479,10 @@ class Window(Gtk.Window):
             for entry in entries:
                 item = Gtk.SeparatorMenuItem()
                 if entry:
-                    text, key, action = entry
+                    icon, text, key, action = entry
                     item = Gtk.MenuItem()
                     row = Gtk.Box(spacing=30)
-                    row.pack_start(Gtk.Label(label=text), False, False, 0)
+                    row.pack_start(labelled(icon, text), False, False, 0)
                     hint = Gtk.Label(label=key)
                     hint.set_sensitive(False)
                     row.pack_end(hint, False, False, 0)
@@ -415,39 +490,49 @@ class Window(Gtk.Window):
                     item.connect("activate", lambda _, action=action: self.act(action))
                 popup.append(item)
             popup.show_all()
-            widget = add(Gtk.MenuButton(label=""), tip)
+            widget = add(Gtk.MenuButton(), tip)
+            widget.add(labelled("all", " "))
             widget.set_popup(popup)
             return widget
 
         def press(key):
             return lambda: self.press(key, key)
 
-        button("Open", "Open another folder (O)", self.choose)
+        button("open", "Open", "Open another folder (O)", self.choose)
         keys = {"grid": "G", "single": "Enter", "film": "F", "pair": "C", "quad": "V"}
         self.view_menu = menu("Change the view", [
-            (text, keys[view], lambda view=view: self.set_view(view)) for view, text in VIEWS.items()
+            (view, text, keys[view], lambda view=view: self.set_view(view)) for view, text in VIEWS.items()
         ] + [
-            None, ("Zoom to 100%", "Z", press("z")), ("Full screen", "F11", press("F11")),
-            ("Hide the bars", "I", press("i")), None, ("Auto-advance on / off", "A", press("a")),
+            None, ("zoom", "Zoom to 100%", "Z", press("z")),
+            ("full", "Full screen", "F11", press("F11")), ("hide", "Hide the bars", "I", press("i")),
+            None, ("advance", "Auto-advance on / off", "A", press("a")),
         ])
         keys = {None: "Shift+0", 0: "N", REJECT: "Shift+X"}
         self.show_menu = menu("Choose which photos to show", [
-            (text, keys.get(value, f"Shift+{value}"), lambda value=value: self.set_filter(value))
+            (self.show_icon(value), text, keys.get(value, f"Shift+{value}"), lambda value=value: self.set_filter(value))
             for value, text in SHOWS.items()])
-        button("−", "Smaller grid (-)", lambda: self.resize_grid(-1))
-        button("+", "Larger grid (+)", lambda: self.resize_grid(1))
-        button("Keys", "Show the keys (?)", press("question"), end=True)
-        button("Copy picks", f"Copy {PICK}+ star photos to “{UPLOAD}” (P)", self.picks, end=True)
-        button("Undo", "Undo the last rating (U)", self.undo_last, end=True)
+        button("smaller", "", "Smaller grid (-)", lambda: self.resize_grid(-1))
+        button("larger", "", "Larger grid (+)", lambda: self.resize_grid(1))
+        button("keys", "Keys", "Show the keys (?)", press("question"), end=True)
+        button("picks", "Copy picks", f"Copy {PICK}+ star photos to “{UPLOAD}” (P)", self.picks, end=True)
+        button("undo", "Undo", "Undo the last rating (U)", self.undo_last, end=True)
         return self.bar
+
+    @staticmethod
+    def show_icon(value):
+        return {None: "all", 0: "unrated", REJECT: "rejected"}.get(value, "stars")
 
     def act(self, action):
         action()
         self.refresh()
 
     def refresh(self):
-        self.view_menu.set_label(f"View: {VIEWS[self.view]} ▾")
-        self.show_menu.set_label(f"Show: {SHOWS[self.filter]} ▾")
+        for menu, icon, text in ((self.view_menu, self.view, VIEWS[self.view]),
+                                 (self.show_menu, self.show_icon(self.filter), SHOWS[self.filter])):
+            picture, label = menu.get_child().get_children()
+            picture.name = icon
+            picture.queue_draw()
+            label.set_text(f"{text} ▾")
         self.bar.set_visible(self.info)
         self.area.queue_draw()
 
