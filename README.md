@@ -2,10 +2,10 @@
 
 **Five stars, low effort.**
 
-A small, dark, keyboard-driven photo importer, culler, rater, tagger, rotater,
-cropper and exporter for Linux. Import a camera card into monthly folders, give
-each photo 1-5 stars or reject it, then export the best ones at the right size
-for sharing.
+A small, dark, keyboard-driven (or AI-driven) photo importer, culler, rater,
+tagger, rotater, cropper and exporter for Linux. Import a camera card into
+monthly folders, give each photo 1-5 stars or reject it, then export the best
+ones at the right size for sharing.
 
 Better yet: Too lazy even to press the keys? Have an agent do it with the
 [MCP](#ai-apps)!
