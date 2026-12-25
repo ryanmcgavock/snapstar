@@ -1,7 +1,8 @@
 # snapstar
 
-A small, dark, keyboard-driven photo culler for Linux. Open a folder, give each
-photo 1-5 stars or reject it, then copy the best ones into a folder to upload.
+A small, dark, keyboard-driven photo importer and culler for Linux. Import a
+camera card into monthly folders, give each photo 1-5 stars or reject it, then
+copy the best ones into a folder to upload.
 
 > **AI-generated software.** The code, tests and documentation here were written
 > by Claude, Anthropic's AI model, at the owner's direction. It is in the public
@@ -11,7 +12,9 @@ photo 1-5 stars or reject it, then copy the best ones into a folder to upload.
 ![snapstar's grid view, shown with generated sample images](docs/grid.png)
 
 - One Python file, using GTK 3 and Pillow
+- Imports from a card or folder, checks every copy and skips what it already has
 - Grid, single photo, filmstrip, compare 2 and compare 4
+- Filters by rating, camera, lens, black & white or file type
 - Never modifies, moves or deletes a photo
 - Ratings are kept in `.xmp` files next to the photos, which darktable can read
 
@@ -34,8 +37,9 @@ This copies `snapstar` to `~/.local/bin` and adds it to the applications menu.
 snapstar ~/Pictures/2026-12
 ```
 
-Without a folder, it opens the newest `YYYY-MM` folder in your Pictures folder.
-It shows the JPEG, PNG, WebP and TIFF files directly inside that folder, ordered
+Without a folder, it opens the newest `YYYY-MM` folder in your library, which is
+your Pictures folder unless you change it. `snapstar --import` starts with the
+import window. It shows the JPEG, PNG, WebP and TIFF files directly inside that folder, ordered
 by file date.
 
 Everything works from the keyboard, and most of it with the mouse too: the top
@@ -58,6 +62,9 @@ clickable. Double-click a photo to enlarge it, and again to zoom.
 | `Shift` + `1` - `5` | Show only that many stars or more |
 | `Shift` + `X` / `N` / `Shift` + `0` | Show rejected / not rated / everything |
 | `P` | Copy photos with 3 or more stars to `upload` inside the folder |
+| `M` | Show or hide photo details |
+| `Ctrl` + `I` | Import from a card or folder |
+| `Ctrl` + `,` | Options |
 | `O` | Open another folder |
 | `I` / `F11` | Hide or show the bars / full screen |
 | `?` | Show the keys |
@@ -65,6 +72,22 @@ clickable. Double-click a photo to enlarge it, and again to zoom.
 
 `P` skips files that are already in `upload`. If you lower a rating later, the
 copy stays there and snapstar tells you, so you can remove it yourself.
+
+## Import
+
+Pick a camera card or any folder, check the preview, then import. Photos, raw
+files and videos are copied into a folder per month by the date they were taken.
+The card is only read, and each copy is compared with its original.
+
+Options has other folder structures (such as year, day or camera), or you can
+write your own: `%Y/{camera}/%m` gives `2026/X100T/12`. It can also put the date
+and time in front of file names, and add your name, copyright and keywords to
+new photos. Those go in the `.xmp` file beside each photo, never in the photo.
+
+snapstar remembers what it has imported in `~/.local/share/snapstar`, so photos
+you have since moved to another drive are not imported again. If two different
+photos share a name, both are kept. Raw files and videos are imported but not
+shown in the grid.
 
 ## Ratings and darktable
 

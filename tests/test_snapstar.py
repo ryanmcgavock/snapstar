@@ -126,13 +126,127 @@ class Files(TempDir):
                 + struct.pack("<HHHII", 1, 0x0112, 3, 1, 8) + struct.pack("<I", 26)
                 + struct.pack("<HHHIIHHIII", 2, 0x0201, 4, 1, start, 0x0202, 4, 1, len(buf.getvalue()), 0)
                 + buf.getvalue())
-        im = snapstar.embedded(self.photo(size=(600, 400), exif=exif))
+        with Image.open(self.photo(size=(600, 400), exif=exif)) as photo:
+            im = snapstar.embedded(photo)
         self.assertEqual(im.size, (107, 160))
         self.assertGreater(im.getpixel((2, 80))[0], 120)
 
     def test_no_embedded_preview(self):
-        with self.assertRaises(Exception):
-            snapstar.embedded(self.photo())
+        with self.assertRaises(Exception), Image.open(self.photo()) as photo:
+            snapstar.embedded(photo)
+
+
+class Metadata(TempDir):
+    def test_describe(self):
+        exif = Image.Exif()
+        exif[0x0110], exif[0x0112] = "GR III   ", 6
+        exif[0x8769] = {0x829A: 0.002, 0x829D: 5.6, 0x8827: 800, 0x9003: "2026:12:20 10:00:00"}
+        with Image.open(self.photo(exif=exif)) as im:
+            info = snapstar.describe(self.dir / "a.jpg", im)
+        self.assertEqual([info[k] for k in ("camera", "shutter", "aperture", "iso", "taken", "size", "type")],
+                         ["GR III", "1/500 s", "f/5.6", "800", "2026-12-20 10:00:00", (40, 60), "JPG"])
+
+    def test_describe_without_exif(self):
+        with Image.open(self.photo("a.png")) as im:
+            info = snapstar.describe(self.dir / "a.png", im)
+        self.assertEqual((info["camera"], info["shutter"], info["type"]), ("", "", "PNG"))
+
+    def test_black_and_white(self):
+        self.assertTrue(snapstar.is_bw(Image.linear_gradient("L")))
+        self.assertFalse(snapstar.is_bw(Image.new("RGB", (9, 9), (120, 122, 118))))
+        self.assertFalse(snapstar.is_bw(Image.new("RGB", (9, 9), (90, 60, 30))))
+
+
+class Importing(TempDir):
+    def setUp(self):
+        super().setUp()
+        self.log, snapstar.LOG = snapstar.LOG, self.dir / "log/imported.tsv"
+        self.addCleanup(setattr, snapstar, "LOG", self.log)
+        self.lib = self.dir / "library"
+        self.settings = snapstar.DEFAULTS | {"library": str(self.lib)}
+        self.card = self.dir / "card"
+
+    def shoot(self, name, when, camera="X100T", colour=0):
+        exif = Image.Exif()
+        exif[0x0110] = camera
+        exif[0x8769] = {0x9003: when}
+        path = self.card / "DCIM" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (30, 20), (colour, 90, 90)).save(path, exif=exif)
+        return path
+
+    def tree(self):
+        return sorted(str(p.relative_to(self.lib)) for p in self.lib.rglob("*") if p.is_file())
+
+    def test_months_and_repeats(self):
+        a = self.shoot("1/A.JPG", "2026:11:30 23:59:59")
+        self.shoot("1/B.JPG", "2026:12:01 00:00:00")
+        before = a.read_bytes()
+        plan = snapstar.ImportPlan(self.card, self.settings)
+        self.assertFalse(self.lib.exists())
+        self.assertEqual(plan.run(), 2)
+        self.assertEqual(self.tree(), ["2026-11/A.JPG", "2026-12/B.JPG"])
+        self.assertEqual((a.read_bytes(), (self.lib / "2026-11/A.JPG").read_bytes()), (before, before))
+        self.assertEqual(snapstar.ImportPlan(self.card, self.settings).new, [])
+        (self.lib / "2026-11/A.JPG").unlink()  # moved elsewhere: still remembered
+        self.assertEqual(snapstar.ImportPlan(self.card, self.settings).new, [])
+        snapstar.LOG.unlink()  # log lost: recognised by content
+        plan = snapstar.ImportPlan(self.card, self.settings)
+        self.assertEqual((len(plan.new), len(plan.known)), (1, 1))
+
+    def test_same_name_different_photo(self):
+        self.shoot("1/A.JPG", "2026:12:01 10:00:00", colour=10)
+        self.shoot("2/A.JPG", "2026:12:02 10:00:00", colour=200)
+        snapstar.ImportPlan(self.card, self.settings).run()
+        self.assertEqual(self.tree(), ["2026-12/A.JPG", "2026-12/A_1.JPG"])
+
+    def test_structure_names_and_credit(self):
+        photo = self.shoot("1/A.JPG", "2026:12:01 10:20:30", camera="GR/III")
+        self.settings |= {"folders": "{camera}/%Y", "rename": True, "creator": "A & B",
+                          "copyright": "CC0", "keywords": "one, two,"}
+        snapstar.ImportPlan(self.card, self.settings).run()
+        name = "GR-III/2026/20261201_102030_A.JPG"
+        self.assertEqual(self.tree(), [name, name + ".xmp"])
+        new = self.lib / name
+        self.assertEqual(new.read_bytes(), photo.read_bytes())
+        expected = {"Creator": "A & B", "Copyright": "CC0", "Keywords": "one, two"}
+        self.assertEqual(snapstar.read_credit(new), expected)
+        snapstar.write_rating(new, 4)
+        self.assertEqual((snapstar.read_rating(new), snapstar.read_credit(new)), (4, expected))
+
+    def test_existing_sidecar_comes_along(self):
+        photo = self.shoot("1/A.JPG", "2026:12:01 10:00:00")
+        snapstar.write_rating(photo, 5)
+        snapstar.ImportPlan(self.card, self.settings | {"creator": "Me"}).run()
+        self.assertEqual(snapstar.read_rating(self.lib / "2026-12/A.JPG"), 5)
+
+    def test_bad_structures(self):
+        for pattern in ("", "/", "../%Y", "a/../b"):
+            with self.assertRaises(ValueError):
+                snapstar.subfolder(pattern, snapstar.datetime.now(), "")
+        self.assertEqual(str(snapstar.subfolder("/%Y", snapstar.datetime(2026, 1, 1), "")), "2026")
+
+    def test_library_cannot_import_itself(self):
+        self.lib.mkdir()
+        for source in (self.lib, self.dir):
+            with self.assertRaises(ValueError):
+                snapstar.ImportPlan(source, self.settings)
+
+    def test_stopping_keeps_what_is_done(self):
+        for i in range(3):
+            self.shoot(f"1/{i}.JPG", "2026:12:01 10:00:00", colour=i * 60)
+        plan = snapstar.ImportPlan(self.card, self.settings, snapstar.threading.Event())
+        self.assertEqual(plan.run(lambda done: plan.cancel.set()), 1)
+        self.assertEqual(len(snapstar.ImportPlan(self.card, self.settings).new), 2)
+
+    def test_settings(self):
+        old, snapstar.SETTINGS = snapstar.SETTINGS, self.dir / "conf/settings.json"
+        self.addCleanup(setattr, snapstar, "SETTINGS", old)
+        self.assertEqual(snapstar.load_settings(), snapstar.DEFAULTS)
+        snapstar.save_settings(self.settings)
+        self.assertEqual(snapstar.load_settings(), self.settings)
+        snapstar.SETTINGS.write_text('{"rename": "yes", "junk": 1, "creator": "Me"}')
+        self.assertEqual(snapstar.load_settings(), snapstar.DEFAULTS | {"creator": "Me"})
 
 
 if __name__ == "__main__":

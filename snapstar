@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""snapstar: rate and cull a folder of photos from the keyboard.
+"""snapstar: import, rate and cull photos from the keyboard.
 
 Ratings are saved in FILE.EXT.xmp sidecars, the layout darktable uses.
 Photos themselves are never modified, moved or deleted.
@@ -8,6 +8,7 @@ AI-generated software, released into the public domain (see LICENSE).
 """
 import hashlib
 import io
+import json
 import math
 import os
 import re
@@ -17,8 +18,10 @@ import tempfile
 import threading
 import warnings
 import xml.etree.ElementTree as ET
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from datetime import datetime
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import cairo
 import gi
@@ -27,7 +30,7 @@ from PIL.ExifTags import IFD
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 warnings.simplefilter("ignore", Image.DecompressionBombWarning)
 
@@ -37,7 +40,42 @@ PICK = 3  # this many stars or more counts as a pick
 UPLOAD = "upload"
 THUMB = 512
 TINY = 160  # the preview cameras embed in each JPEG
-CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "snapstar"
+
+
+def xdg(variable, fallback):
+    return Path(os.environ.get(variable) or Path.home() / fallback) / "snapstar"
+
+
+CACHE = xdg("XDG_CACHE_HOME", ".cache")
+SETTINGS = xdg("XDG_CONFIG_HOME", ".config") / "settings.json"
+LOG = xdg("XDG_DATA_HOME", ".local/share") / "imported.tsv"
+
+# ---------------------------------------------------------------- settings
+
+MONTHLY = "%Y-%m"
+DEFAULTS = {"library": "", "folders": MONTHLY, "rename": False, "creator": "", "copyright": "",
+            "keywords": "", "panel": False, "last": ""}
+
+
+def load_settings():
+    try:
+        saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
+        return DEFAULTS | {k: v for k, v in saved.items()
+                           if k in DEFAULTS and type(v) is type(DEFAULTS[k])}
+    except (OSError, ValueError, AttributeError):
+        return dict(DEFAULTS)
+
+
+def save_settings(settings):
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(SETTINGS, json.dumps(settings, indent=2).encode("utf-8"))
+
+
+def library(settings):
+    """Where imported photos go."""
+    return Path(settings["library"] or GLib.get_user_special_dir(
+        GLib.UserDirectory.DIRECTORY_PICTURES) or Path.home() / "Pictures")
+
 
 # ---------------------------------------------------------------- ratings
 
@@ -49,7 +87,9 @@ NEW_SIDECAR = """<?xml version="1.0" encoding="UTF-8"?>
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
   <rdf:Description rdf:about=""
     xmlns:xmp="http://ns.adobe.com/xap/1.0/"
-   xmp:Rating="{}"/>
+    xmlns:dc="http://purl.org/dc/elements/1.1/"
+   xmp:Rating="{}">{}
+  </rdf:Description>
  </rdf:RDF>
 </x:xmpmeta>
 """
@@ -102,8 +142,30 @@ def write_rating(photo, rating):
     elif rating == 0:
         return
     else:
-        text = NEW_SIDECAR.format(rating)
+        text = NEW_SIDECAR.format(rating, "")
     write_atomic(path, text.encode("utf-8"))
+
+
+def credit_xml(settings):
+    """Sidecar elements for the creator, copyright and keywords in settings."""
+    def items(field, kind, values, lang=""):
+        rows = "".join(f"<rdf:li{lang}>{escape(v)}</rdf:li>" for v in values if v)
+        return f"\n   <dc:{field}><rdf:{kind}>{rows}</rdf:{kind}></dc:{field}>" if rows else ""
+    return (items("creator", "Seq", [settings["creator"].strip()])
+            + items("rights", "Alt", [settings["copyright"].strip()], ' xml:lang="x-default"')
+            + items("subject", "Bag", [k.strip() for k in settings["keywords"].split(",")]))
+
+
+def read_credit(photo):
+    """The creator, copyright and keywords in a photo's sidecar, as text."""
+    try:
+        root = ET.fromstring(sidecar(photo).read_bytes())
+    except (OSError, ET.ParseError):
+        return {}
+    dc, li = "{http://purl.org/dc/elements/1.1/}", "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}li"
+    found = {name: ", ".join(e.text for e in root.iterfind(f".//{dc}{field}//{li}") if e.text)
+             for name, field in (("Creator", "creator"), ("Copyright", "rights"), ("Keywords", "subject"))}
+    return {name: text for name, text in found.items() if text}
 
 
 class Photo:
@@ -122,12 +184,12 @@ def scan(folder):
     return [Photo(p) for _, _, p in sorted(found)]
 
 
-def default_folder():
-    """The newest YYYY-MM folder in ~/Pictures, else ~/Pictures."""
-    pictures = Path(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
-                    or Path.home() / "Pictures")
-    months = [p for p in pictures.glob("[0-9][0-9][0-9][0-9]-[0-9][0-9]") if p.is_dir()]
-    return max(months, default=pictures)
+def default_folder(settings):
+    """The newest YYYY-MM folder in the library, else the last one used."""
+    root = library(settings)
+    months = [p for p in root.glob("[0-9][0-9][0-9][0-9]-[0-9][0-9]") if p.is_dir()]
+    last = Path(settings["last"] or root)
+    return max(months, default=last if last.is_dir() else root)
 
 
 def copy_picks(photos, dest):
@@ -151,6 +213,187 @@ def copy_picks(photos, dest):
     return copied, present, stale
 
 
+# ---------------------------------------------------------------- metadata
+
+TYPES = {"JPEG": "JPG", "MPO": "JPG"}
+
+
+def camera_name(exif):
+    return str(exif.get(0x0110) or "").strip("\0 ")
+
+
+def describe(path, im):
+    """What the panel and the filters need to know about an opened photo."""
+    exif = im.getexif()
+    shot = exif.get_ifd(IFD.Exif)
+
+    def number(tag):
+        try:
+            return float(shot[tag])
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            return 0.0
+    w, h = im.size
+    seconds, bias = number(0x829A), number(0x9204)
+    iso = shot.get(0x8827)
+    return {
+        "camera": camera_name(exif),
+        "lens": str(shot.get(0xA434) or "").strip("\0 "),
+        "taken": str(shot.get(0x9003) or "").strip("\0 ").replace(":", "-", 2),
+        "shutter": "" if seconds <= 0 else f"{seconds:g} s" if seconds >= 0.3 else f"1/{1 / seconds:.0f} s",
+        "aperture": f"f/{number(0x829D):g}" if number(0x829D) else "",
+        "iso": str(iso[0] if isinstance(iso, tuple) else iso or ""),
+        "focal": f"{number(0x920A):g} mm" if number(0x920A) else "",
+        "bias": f"{bias:+.1f} EV" if bias else "",
+        "size": (h, w) if exif.get(0x0112, 1) in (5, 6, 7, 8) else (w, h),
+        "bytes": path.stat().st_size,
+        "type": TYPES.get(im.format, im.format),
+        "gps": bool(exif.get_ifd(IFD.GPSInfo)),
+        "bw": None,
+    }
+
+
+def is_bw(im):
+    """True for real monochrome. A color photo of something gray still has faint color."""
+    im = im.convert("YCbCr")
+    drift = sum(abs(value - 128) * count for channel in im.split()[1:]
+                for value, count in enumerate(channel.histogram()))
+    return drift / (2 * im.width * im.height) < 0.3
+
+
+# ---------------------------------------------------------------- importing
+
+IMPORTABLE = EXTS | {".heic", ".heif", ".hif", ".raf", ".cr2", ".cr3", ".nef", ".arw", ".dng",
+                     ".orf", ".rw2", ".pef", ".mov", ".mp4"}
+
+
+def read_exif(path):
+    with open(path, "rb") as f:
+        if f.read(4) in (b"II*\0", b"MM\0*"):  # DNG and other TIFF-based raws
+            f.seek(0)
+            exif = Image.Exif()
+            exif.load_from_fp(f)
+            exif.get_ifd(IFD.Exif)  # read it while the file is open
+            return exif
+    with Image.open(path) as im:
+        return im.getexif()
+
+
+def shot_with(path):
+    """(capture time, camera). Without EXIF the time is the file's own."""
+    camera = ""
+    try:
+        exif = read_exif(path)
+        camera = camera_name(exif)
+        value = exif.get_ifd(IFD.Exif).get(0x9003) or exif.get(0x0132)
+        return datetime.strptime(str(value).strip("\0 "), "%Y:%m:%d %H:%M:%S"), camera
+    except Exception:  # damaged, unknown or missing metadata
+        return datetime.fromtimestamp(int(path.stat().st_mtime)), camera
+
+
+def subfolder(pattern, when, camera):
+    """The folder a photo belongs in, relative to the library."""
+    camera = re.sub(r'[/\\:*?"<>|]', "-", camera).strip(". ") or "Unknown camera"
+    parts = when.strftime(pattern).replace("{camera}", camera).split("/")
+    parts = [part.strip() for part in parts if part.strip()]
+    if not parts or any(part in (".", "..") for part in parts):
+        raise ValueError("Use one or more folder names, separated by /")
+    return Path(*parts)
+
+
+def sha(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").digest()
+
+
+def pick_target(src, folder, name, claimed):
+    """(path, already there). Never a path that holds a different file."""
+    stem, ext = os.path.splitext(name)
+    n = 0
+    while True:
+        dst = folder / (f"{stem}_{n}{ext}" if n else name)
+        if dst not in claimed:
+            if not dst.exists():
+                return dst, False
+            if dst.stat().st_size == src.stat().st_size and sha(dst) == sha(src):
+                return dst, True
+        n += 1
+
+
+def copy_verified(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.with_name(f".{dst.name}.part")
+    try:
+        shutil.copy2(src, part)
+        with open(part, "rb+") as f:
+            os.fsync(f.fileno())
+        if sha(src) != sha(part):
+            raise OSError(f"The copy of {src.name} does not match the original")
+        os.replace(part, dst)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+class ImportPlan:
+    """What importing source would do. Nothing is copied until run()."""
+
+    def __init__(self, source, settings, cancel=threading.Event()):
+        self.settings, self.cancel = settings, cancel
+        dest = library(settings)
+        root = source / "DCIM" if (source / "DCIM").is_dir() else source
+        if dest.resolve().is_relative_to(root.resolve()):
+            raise ValueError("That folder contains your library, so there is nothing to import from it")
+        files = sorted(Path(folder, name) for folder, _, names in os.walk(root) for name in names
+                       if not name.startswith(".") and os.path.splitext(name)[1].lower() in IMPORTABLE)
+        seen = set(LOG.read_text(encoding="utf-8").splitlines()) if LOG.exists() else set()
+        self.new, self.known, self.total, claimed = [], [], len(files), set()
+        for src in files:
+            if cancel.is_set():
+                return
+            when, camera = shot_with(src)
+            key = f"{src.name}\t{src.stat().st_size}\t{when:%Y-%m-%d %H:%M:%S}"
+            if key in seen:
+                continue
+            name = f"{when:%Y%m%d_%H%M%S}_{src.name}" if settings["rename"] else src.name
+            dst, there = pick_target(src, dest / subfolder(settings["folders"], when, camera), name, claimed)
+            claimed.add(dst)
+            (self.known if there else self.new).append((src, dst, key))
+        self.bytes = sum(src.stat().st_size for src, _, _ in self.new)
+        self.folders = Counter(dst.parent for _, dst, _ in self.new)
+
+    def run(self, progress=lambda done: None):
+        """Copy everything new, checking each copy. Returns how many were copied."""
+        space = library(self.settings)
+        while not space.exists():
+            space = space.parent
+        if self.bytes + 500_000_000 > shutil.disk_usage(space).free:
+            raise OSError("Not enough free space for these photos")
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        credit = credit_xml(self.settings)
+        done = 0
+        with open(LOG, "a", encoding="utf-8") as log:
+            log.writelines(key + "\n" for _, _, key in self.known)
+            for src, dst, key in self.new:
+                if self.cancel.is_set():
+                    break
+                copy_verified(src, dst)
+                if not sidecar(dst).exists():
+                    if sidecar(src).exists():
+                        shutil.copy2(sidecar(src), sidecar(dst))
+                    elif credit:
+                        write_atomic(sidecar(dst), NEW_SIDECAR.format(0, credit).encode("utf-8"))
+                log.write(key + "\n")
+                log.flush()
+                done += 1
+                progress(done)
+        return done
+
+
+def cards():
+    """Mounted camera cards: anything mounted with a DCIM folder on it."""
+    roots = [m.get_root().get_path() for m in Gio.VolumeMonitor.get().get_mounts()]
+    return [Path(root) for root in roots if root and Path(root, "DCIM").is_dir()]
+
+
 # ---------------------------------------------------------------- image loading
 
 def decode(path, size=None):
@@ -164,11 +407,10 @@ def decode(path, size=None):
         return im
 
 
-def embedded(path):
+def embedded(im):
     """The camera's own tiny preview: poor quality, but some 50 times faster to read."""
-    with Image.open(path) as im:
-        exif, (w, h) = im.getexif(), im.size
-        where, data = exif.get_ifd(IFD.IFD1), im.info["exif"][6:]
+    exif, (w, h) = im.getexif(), im.size
+    where, data = exif.get_ifd(IFD.IFD1), im.info["exif"][6:]
     start = where[0x0201]
     tiny = Image.open(io.BytesIO(data[start:start + where[0x0202]])).convert("RGB")
     tiny = ImageOps.fit(tiny, (TINY, round(TINY * h / w)))  # trims the black bars
@@ -212,8 +454,9 @@ class Loader:
     thumbnails for the rest of the folder into the disk cache.
     """
 
-    def __init__(self, on_ready, budget=400_000_000, workers=3):
-        self.on_ready, self.budget = on_ready, budget
+    def __init__(self, on_ready, on_indexed, budget=400_000_000, workers=3):
+        self.on_ready, self.on_indexed, self.budget = on_ready, on_indexed, budget
+        self.info, self.unindexed = {}, 0  # metadata by path, and how many are still to read
         self.cache, self.used, self.tiny = OrderedDict(), 0, {}
         self.queue, self.busy, self.wanted = [], set(), set()
         self.previews, self.warm, self.warming = [], [], False
@@ -224,7 +467,7 @@ class Loader:
     def open(self, paths):
         """Start preparing a whole folder, forgetting the previous one."""
         with self.cond:
-            self.tiny = {}
+            self.tiny, self.info, self.unindexed = {}, {}, len(paths)
             self.previews, self.warm = paths[::-1], paths[::-1]
             self.cond.notify_all()
 
@@ -259,15 +502,22 @@ class Loader:
                 while not (key := self._next()):
                     self.cond.wait()
                 self.busy.add(key)
-                tiny = self.tiny
+                tiny, info = self.tiny, self.info
             path, size = key
             surface = False
             try:
                 if size == "warm":
-                    if not cache_file(path).exists():
-                        thumbnail(path)
+                    unknown = path in info and info[path]["bw"] is None
+                    if unknown or not cache_file(path).exists():
+                        im = thumbnail(path)
+                        if unknown:
+                            info[path]["bw"] = is_bw(im)
                 elif size == TINY:
-                    surface = to_surface(embedded(path))
+                    with Image.open(path) as im:
+                        info[path] = describe(path, im)
+                        im = embedded(im)
+                    info[path]["bw"] = is_bw(im)
+                    surface = to_surface(im)
                 else:
                     surface = to_surface(thumbnail(path) if size == THUMB else decode(path, size))
             except Exception:  # Pillow raises many types on damaged or preview-less files
@@ -277,9 +527,15 @@ class Loader:
                 if size == "warm":
                     self.warming = False
                     self.cond.notify()
+                    if not self.warm:
+                        GLib.idle_add(self.on_indexed)
                     continue
                 if size == TINY:
                     tiny[path] = surface
+                    if info is self.info:
+                        self.unindexed -= 1
+                        if not self.unindexed:
+                            GLib.idle_add(self.on_indexed)
                 else:
                     self._store(key, surface)
             GLib.idle_add(self.on_ready)
@@ -303,12 +559,21 @@ class Loader:
 BG, PANEL = (0.07,) * 3, (0.10,) * 3
 DIM, TEXT, STAR = (0.42,) * 3, (0.72,) * 3, (0.88, 0.70, 0.30)
 RED = (0.80, 0.30, 0.28)
-BAR, STRIP, GAP = 26, 112, 6
+BAR, STRIP, GAP, SIDE = 26, 112, 6, 250
 CSS = b"""
 .bar { background: #1a1a1a; padding: 2px 4px; }
 .bar button { background: none; border: none; box-shadow: none; text-shadow: none;
               color: #a8a8a8; font-size: 12px; min-height: 22px; padding: 0 9px; }
 .bar button:hover, .bar button:checked { background: #303030; color: #e6e6e6; }
+.dialog { background: #1a1a1a; }
+.dialog label, .dialog checkbutton { color: #c8c8c8; font-size: 13px; }
+.dialog button, .dialog entry { background: #2a2a2a; color: #dcdcdc; border: 1px solid #3a3a3a;
+    box-shadow: none; text-shadow: none; caret-color: #dcdcdc; }
+.dialog button:hover, .dialog entry:focus { background: #343434; border-color: #555; }
+.dialog button:disabled, .dialog button:disabled label { color: #6a6a6a; }
+.dialog check { background: #2a2a2a; border: 1px solid #555; color: #e0b34d; }
+.dialog progress { background: #e0b34d; border: none; }
+.dialog trough { background: #2a2a2a; border: none; }
 .barmenu { background: #1f1f1f; border: 1px solid #333; padding: 4px 0; }
 .barmenu menuitem { color: #c8c8c8; font-size: 12px; padding: 4px 10px; }
 .barmenu menuitem:hover { background: #343434; color: #fff; }
@@ -317,6 +582,10 @@ CSS = b"""
 """
 VIEWS = {"grid": "Grid", "single": "Single photo", "film": "Filmstrip",
          "pair": "Compare 2", "quad": "Compare 4"}
+FILTERS = {"camera": "Camera", "lens": "Lens", "bw": "Color", "type": "File type"}
+FOLDERS = {MONTHLY: "Month", "%Y/%Y-%m": "Year / month", "%Y-%m-%d": "Day",
+           "%Y-%m/%Y-%m-%d": "Month / day", "%Y": "Year", "{camera}/%Y-%m": "Camera / month",
+           "%Y-%m/{camera}": "Month / camera"}
 SHOWS = {None: "Everything", 5: "5 stars", 4: "4+ stars", 3: "3+ stars", 2: "2+ stars",
          1: "1+ stars", 0: "Not rated", REJECT: "Rejected"}
 CELLS = [110, 150, 200, 270, 360, 480]
@@ -328,11 +597,12 @@ HELP = [
               ("Home / End", "first / last")]),
     ("View", [("Enter", "single photo / back"), ("G", "grid"), ("+ / -", "grid size"),
               ("F", "filmstrip"), ("C", "compare 2"), ("V", "compare 4"),
-              ("Z", "zoom to 100%, drag to pan"), ("I", "hide / show the bars"), ("F11", "full screen")]),
+              ("Z", "zoom to 100%, drag to pan"), ("M", "photo details"), ("I", "hide / show the bars"), ("F11", "full screen")]),
     ("Show only", [("Shift + 1 – 5", "that many stars or more"), ("Shift + X", "rejected"),
                    ("N", "not rated yet"), ("Shift + 0", "everything")]),
-    ("Finish", [("P", f"copy {PICK}+ star photos to “{UPLOAD}”"), ("O", "open another folder"),
-                ("Q", "quit")]),
+    ("Files", [("Ctrl + I", "import from a card or folder"), ("O", "open another folder"),
+               ("P", f"copy {PICK}+ star photos to “{UPLOAD}”"), ("Ctrl + ,", "options"),
+               ("Q", "quit")]),
 ]
 
 
@@ -370,13 +640,20 @@ ICONS = {
     "undo": [("line", 6, 2.5, 2.5, 6, 6, 9.5), ("line", 2.5, 6, 10, 6, 12.5, 7, 13.5, 9.5, 12.5, 12, 10, 13, 6, 13)],
     "picks": [("line", 8, 13.5, 2.5, 8, 2, 5.5, 3.5, 3.3, 6, 3.2, 8, 5.2, 10, 3.2, 12.5, 3.3, 14, 5.5,
                13.5, 8, 8, 13.5)],
+    "import": [("line", 8, 2, 8, 9.5), ("line", 4.8, 6.5, 8, 9.7, 11.2, 6.5),
+               ("line", 2, 10, 2, 13.5, 14, 13.5, 14, 10)],
+    "filter": [("line", 2, 4, 14, 4), ("line", 4.5, 8, 11.5, 8), ("line", 7, 12, 9, 12)],
+    "details": [("box", 1.5, 2.5, 13, 11), ("line", 10, 2.5, 10, 13.5), ("line", 12, 6, 12.6, 6),
+                ("line", 12, 9, 12.6, 9)],
+    "options": [("line", 2, 5, 7, 5), ("ring", 9, 5, 2), ("line", 11, 5, 14, 5),
+                ("line", 2, 11, 3.5, 11), ("ring", 5.5, 11, 2), ("line", 7.5, 11, 14, 11)],
     "keys": [("box", 1, 3.5, 14, 9), ("dot", 4.5, 6.7, 0.9), ("dot", 8, 6.7, 0.9), ("dot", 11.5, 6.7, 0.9),
              ("line", 5, 9.8, 11, 9.8)],
 }
 
 
 class Icon(Gtk.DrawingArea):
-    """One of ICONS, in the text colour of whatever it sits in."""
+    """One of ICONS, in the text color of whatever it sits in."""
 
     def __init__(self, name):
         super().__init__(valign=Gtk.Align.CENTER)
@@ -412,9 +689,252 @@ class Icon(Gtk.DrawingArea):
                 cr.stroke()
 
 
+class Dialog(Gtk.Window):
+    """A small form that belongs to the main window."""
+
+    def __init__(self, parent, title):
+        super().__init__(title=title, transient_for=parent, modal=True, resizable=False,
+                         window_position=Gtk.WindowPosition.CENTER_ON_PARENT,
+                         type_hint=Gdk.WindowTypeHint.DIALOG)
+        self.get_style_context().add_class("dialog")
+        self.app, self.rows = parent, 0
+        self.grid = Gtk.Grid(row_spacing=10, column_spacing=12, margin=18)
+        self.add(self.grid)
+        self.connect("key-press-event", lambda _, e: e.keyval == Gdk.KEY_Escape and (self.close() or True))
+
+    def row(self, text, *widgets):
+        self.grid.attach(Gtk.Label(label=text, xalign=1), 0, self.rows, 1, 1)
+        box = Gtk.Box(spacing=8)
+        for i, widget in enumerate(widgets):
+            box.pack_start(widget, i == 0, True, 0)
+        self.grid.attach(box, 1, self.rows, 1, 1)
+        self.rows += 1
+
+    def wide(self, widget):
+        self.grid.attach(widget, 0, self.rows, 2, 1)
+        self.rows += 1
+
+    def note(self):
+        label = Gtk.Label(xalign=0, wrap=True, max_width_chars=58, width_chars=58)
+        self.wide(label)
+        return label
+
+    def buttons(self, *specs):
+        box = Gtk.Box(spacing=8)
+        made = []
+        for text, action, end in specs:
+            button = Gtk.Button(label=text)
+            button.connect("clicked", lambda _, action=action: action())
+            (box.pack_end if end else box.pack_start)(button, False, False, 0)
+            made.append(button)
+        self.wide(box)
+        return made
+
+    def choose_folder(self, title, start):
+        dialog = Gtk.FileChooserDialog(title=title, parent=self, action=Gtk.FileChooserAction.SELECT_FOLDER)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Choose", Gtk.ResponseType.OK)
+        dialog.set_current_folder(str(start))
+        folder = dialog.get_filename() if dialog.run() == Gtk.ResponseType.OK else None
+        dialog.destroy()
+        return folder
+
+
+class Options(Dialog):
+    def __init__(self, parent, app, on_saved=lambda: None):
+        super().__init__(parent, "Options")
+        self.main, self.on_saved = app, on_saved
+        now = app.settings
+        self.library = str(library(now))
+        self.place = Gtk.Button(label=self.library)
+        self.place.connect("clicked", self.pick_library)
+        self.row("Import into", self.place)
+        self.preset = Gtk.ComboBoxText()
+        for pattern, name in FOLDERS.items():
+            self.preset.append(pattern, name)
+        self.preset.append("custom", "Custom…")
+        self.pattern = Gtk.Entry(text=now["folders"], width_chars=20)
+        self.row("Folders", self.preset, self.pattern)
+        self.rename = Gtk.CheckButton(label="Put the date and time in front of file names",
+                                      active=now["rename"])
+        self.row("Names", self.rename)
+        self.example = self.note()
+        self.creator = Gtk.Entry(text=now["creator"], placeholder_text="Your name")
+        self.copyright = Gtk.Entry(text=now["copyright"], placeholder_text="© Your name, CC BY 4.0 …")
+        self.keywords = Gtk.Entry(text=now["keywords"], placeholder_text="family, holiday")
+        self.row("Creator", self.creator)
+        self.row("Copyright", self.copyright)
+        self.row("Keywords", self.keywords)
+        self.note().set_text("These are added to photos as you import them, in the .xmp file beside "
+                             "each one. Leave them empty to add nothing.")
+        _, self.save_button = self.buttons(("Cancel", self.close, False), ("Save", self.save, True))
+        self.preset.connect("changed", self.on_preset)
+        self.pattern.connect("changed", self.check)
+        self.rename.connect("toggled", self.check)
+        self.preset.set_active_id(now["folders"] if now["folders"] in FOLDERS else "custom")
+        self.show_all()
+        self.on_preset()
+
+    def pick_library(self, _):
+        folder = self.choose_folder("Import into", self.library)
+        if folder:
+            self.library = folder
+            self.place.set_label(folder)
+            self.check()
+
+    def on_preset(self, *_):
+        custom = self.preset.get_active_id() == "custom"
+        self.pattern.set_visible(custom)
+        if not custom:
+            self.pattern.set_text(self.preset.get_active_id())
+        self.check()
+
+    def check(self, *_):
+        when = datetime.now()
+        try:
+            folder = subfolder(self.pattern.get_text(), when, "X100T")
+            name = f"{when:%Y%m%d_%H%M%S}_" * self.rename.get_active() + "DSCF0001.JPG"
+            text = f"Example: {Path(self.library).name}/{folder}/{name}"
+            if self.preset.get_active_id() == "custom":
+                text += "\n%Y year, %m month, %d day, {camera} camera, / for a folder inside a folder"
+        except ValueError as e:
+            text = str(e)
+            self.save_button.set_sensitive(False)
+        else:
+            self.save_button.set_sensitive(True)
+        self.example.set_text(text)
+
+    def save(self):
+        self.main.settings.update(
+            library=self.library, folders=self.pattern.get_text().strip(), rename=self.rename.get_active(),
+            creator=self.creator.get_text(), copyright=self.copyright.get_text(),
+            keywords=self.keywords.get_text())
+        self.main.remember()
+        self.close()
+        self.on_saved()
+
+
+class Import(Dialog):
+    def __init__(self, app):
+        super().__init__(app, "Import photos")
+        self.source = Gtk.ComboBoxText()
+        self.folder = Gtk.Button(label="Choose folder…")
+        self.folder.connect("clicked", self.pick_source)
+        self.row("From", self.source, self.folder)
+        self.into = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        self.row("Into", self.into)
+        self.summary = self.note()
+        self.progress = Gtk.ProgressBar()
+        self.wide(self.progress)
+        self.options, self.start, self.cancel_button = self.buttons(
+            ("Options…", lambda: Options(self, app, self.look), False),
+            ("Import", self.run, True), ("Cancel", self.close, True))
+        self.plan, self.running, self.chosen = None, False, None
+        self.cancel = threading.Event()
+        monitor = Gio.VolumeMonitor.get()
+        self.signals = [(monitor, monitor.connect(name, lambda *_: self.list_cards()))
+                        for name in ("mount-added", "mount-removed")]
+        self.connect("destroy", self.on_destroy)
+        self.source.connect("changed", self.look)
+        self.show_all()
+        self.list_cards()
+
+    def on_destroy(self, _):
+        self.cancel.set()
+        for monitor, signal in self.signals:
+            monitor.disconnect(signal)
+
+    def list_cards(self):
+        if self.running:
+            return
+        before = self.source.get_active_id()
+        self.source.handler_block_by_func(self.look)
+        self.source.remove_all()
+        for path in dict.fromkeys(cards() + ([Path(self.chosen)] if self.chosen else [])):
+            self.source.append(str(path), path.name or str(path))
+        if not (before and self.source.set_active_id(before)):
+            self.source.set_active(0)
+        self.source.handler_unblock_by_func(self.look)
+        self.look()
+
+    def pick_source(self, _):
+        folder = self.choose_folder("Import from", Path.home())
+        if folder:
+            self.chosen = folder
+            self.list_cards()
+            self.source.set_active_id(folder)
+
+    def look(self, *_):
+        """Work out what would be imported, without copying anything."""
+        self.cancel.set()
+        self.cancel = cancel = threading.Event()
+        self.plan = None
+        self.start.set_sensitive(False)
+        self.start.set_label("Import")
+        self.progress.set_fraction(0)
+        settings = dict(self.app.settings)
+        self.into.set_text(f"{library(settings)}  ·  {FOLDERS.get(settings['folders'], settings['folders'])}")
+        source = self.source.get_active_id()
+        if not source:
+            return self.summary.set_text("Insert a camera card, or choose a folder.")
+        self.summary.set_text("Looking at the photos…")
+
+        def work():
+            try:
+                result = ImportPlan(Path(source), settings, cancel)
+            except (OSError, ValueError) as e:
+                result = e
+            GLib.idle_add(show, result)
+
+        def show(result):
+            if cancel.is_set():
+                return
+            if isinstance(result, Exception):
+                return self.summary.set_text(str(result))
+            self.plan = result
+            n = len(result.new)
+            lines = [f"{result.total} on the card or folder, {n} new ({result.bytes / 1e9:.2f} GB)"]
+            shown = sorted(result.folders.items())
+            root = library(settings)
+            lines += [f"    {count}  →  {folder.relative_to(root)}" for folder, count in shown[:8]]
+            if len(shown) > 8:
+                lines.append(f"    and {len(shown) - 8} more folders")
+            self.summary.set_text("\n".join(lines))
+            self.start.set_sensitive(n > 0)
+            self.start.set_label(f"Import {n}" if n else "Nothing new")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def run(self):
+        plan, self.running = self.plan, True
+        total = len(plan.new)
+        for widget in (self.source, self.folder, self.options, self.start):
+            widget.set_sensitive(False)
+        self.cancel_button.set_label("Stop")
+
+        def step(done):
+            if self.running and not self.cancel.is_set():
+                self.progress.set_fraction(done / total)
+                self.summary.set_text(f"{done} of {total} copied and checked")
+
+        def work():
+            try:
+                done, problem = plan.run(lambda n: GLib.idle_add(step, n)), ""
+            except OSError as e:
+                done, problem = None, str(e)
+            GLib.idle_add(finish, done, problem)
+
+        def finish(done, problem):
+            self.running = False
+            self.app.imported(plan, done, problem)
+            self.destroy()
+
+        threading.Thread(target=work).start()  # not a daemon: finish the current file on quit
+
+
 class Window(Gtk.Window):
-    def __init__(self, folder):
+    def __init__(self, folder=None):
         super().__init__(title="snapstar")
+        self.settings = load_settings()
         self.set_default_size(1280, 800)
         self.set_icon_name("camera-photo")
         self.area = Gtk.DrawingArea()
@@ -432,7 +952,8 @@ class Window(Gtk.Window):
         self.area.connect("scroll-event", self.on_scroll)
         self.connect("destroy", Gtk.main_quit)
 
-        self.loader = Loader(self.area.queue_draw)
+        self.loader = Loader(self.area.queue_draw, self.indexed)
+        self.only = dict.fromkeys(FILTERS)
         self.view, self.back = "grid", "grid"
         self.cell = 2
         self.scroll, self.follow = 0, True
@@ -443,7 +964,7 @@ class Window(Gtk.Window):
         self.size = (1280, 800)
         self.hits, self.stars = [], []
         self.drag, self.wheel = None, 0
-        self.open(folder)
+        self.open(folder or default_folder(self.settings))
 
     # ---- toolbar
 
@@ -503,6 +1024,7 @@ class Window(Gtk.Window):
         name = self.open_button.get_child().get_children()[1]
         name.set_ellipsize(Pango.EllipsizeMode.END)
         name.set_max_width_chars(28)
+        button("import", "Import", "Import from a card or folder (Ctrl+I)", lambda: Import(self))
         keys = {"grid": "G", "single": "Enter", "film": "F", "pair": "C", "quad": "V"}
         self.view_menu = menu("Change the view", [
             (view, text, keys[view], lambda view=view: self.set_view(view)) for view, text in VIEWS.items()
@@ -515,9 +1037,12 @@ class Window(Gtk.Window):
         self.show_menu = menu("Choose which photos to show", [
             (self.show_icon(value), text, keys.get(value, f"Shift+{value}"), lambda value=value: self.set_filter(value))
             for value, text in SHOWS.items()])
+        self.filter_menu = menu("Show only photos with certain details", [])
         button("smaller", "", "Smaller grid (-)", lambda: self.resize_grid(-1))
         button("larger", "", "Larger grid (+)", lambda: self.resize_grid(1))
         button("keys", "Keys", "Show the keys (?)", press("question"), end=True)
+        button("options", "Options", "Where and how to import (Ctrl+,)", lambda: Options(self, self), end=True)
+        button("details", "Details", "Show or hide photo details (M)", press("m"), end=True)
         button("picks", "Copy picks", f"Copy {PICK}+ star photos to “{UPLOAD}” (P)", self.picks, end=True)
         button("undo", "Undo", "Undo the last rating (U)", self.undo_last, end=True)
         return self.bar
@@ -531,7 +1056,9 @@ class Window(Gtk.Window):
         self.refresh()
 
     def refresh(self):
+        chosen = [self.filter_name(k, v) for k, v in self.only.items() if v is not None]
         for menu, icon, text in ((self.view_menu, self.view, VIEWS[self.view]),
+                                 (self.filter_menu, "filter", ", ".join(chosen) or "Filter"),
                                  (self.show_menu, self.show_icon(self.filter), SHOWS[self.filter])):
             picture, label = menu.get_child().get_children()
             picture.name = icon
@@ -541,6 +1068,44 @@ class Window(Gtk.Window):
         self.open_button.set_tooltip_text(f"{self.folder}\nOpen another folder (O)")
         self.bar.set_visible(self.info)
         self.area.queue_draw()
+
+    @staticmethod
+    def filter_name(field, value):
+        if field == "bw":
+            return "Black & white" if value else "Color"
+        return value or "Unknown"
+
+    def fill_filter_menu(self):
+        """List what this folder actually contains, with counts."""
+        popup = self.filter_menu.get_popup()
+        for item in popup.get_children():
+            popup.remove(item)
+
+        def entry(target, text, action, sensitive=True):
+            item = Gtk.MenuItem(label=text, sensitive=sensitive)
+            if action:
+                item.connect("activate", lambda _: self.act(action))
+            target.append(item)
+            return item
+        info = list(self.loader.info.values())
+        for field, title in FILTERS.items():
+            counts = Counter(i[field] for i in info if i[field] is not None)
+            if not any(counts) and field != "bw":
+                continue
+            inside = Gtk.Menu()
+            inside.get_style_context().add_class("barmenu")
+            mark = "●  " if self.only[field] is None else "     "
+            entry(inside, f"{mark}Any", lambda field=field: self.set_only(field, None))
+            for value, count in counts.most_common(20):
+                mark = "●  " if self.only[field] == value else "     "
+                entry(inside, f"{mark}{self.filter_name(field, value)}   ({count})",
+                      lambda field=field, value=value: self.set_only(field, value))
+            entry(popup, title, None).set_submenu(inside)
+        if not info:
+            entry(popup, "Nothing to filter yet", None, False)
+        popup.append(Gtk.SeparatorMenuItem())
+        entry(popup, "Clear filters", self.clear_filters)
+        popup.show_all()
 
     def resize_grid(self, step):
         if self.view != "grid":
@@ -561,15 +1126,59 @@ class Window(Gtk.Window):
             return self.say(f"Can't open folder: {e.strerror}")
         self.folder, self.photos = folder, photos
         self.shown, self.filter, self.cur, self.undo = photos[:], None, 0, []
+        self.only = dict.fromkeys(FILTERS)
         self.scroll, self.follow, self.zoom = 0, True, False
         self.set_title(f"{folder.name} – snapstar")
         self.loader.open([p.path for p in photos])
+        self.fill_filter_menu()
+        if str(folder) != self.settings["last"]:
+            self.settings["last"] = str(folder)
+            self.remember()
         self.refresh()
 
     def current(self):
         return self.shown[self.cur] if self.shown else None
 
+    def remember(self):
+        try:
+            save_settings(self.settings)
+        except OSError as e:
+            self.say(f"Settings not saved: {e.strerror}")
+
+    def indexed(self):
+        """The loader has read this folder's metadata."""
+        if any(v is not None for v in self.only.values()):
+            self.set_filter(self.filter)
+        self.fill_filter_menu()
+        self.refresh()
+
+    def set_only(self, field, value):
+        self.only[field] = value
+        self.set_filter(self.filter)
+        GLib.idle_add(self.fill_filter_menu)  # not while this menu is still in use
+
+    def clear_filters(self):
+        self.only = dict.fromkeys(FILTERS)
+        self.set_filter(None)
+        GLib.idle_add(self.fill_filter_menu)
+
+    def imported(self, plan, done, problem):
+        """Show the folder that got the newest photos."""
+        there = [dst for _, dst, _ in plan.new if dst.exists()]
+        if there:
+            self.open(max(there, key=lambda p: p.stat().st_mtime).parent)
+        if problem:
+            self.say(f"Import stopped: {problem}", 15)
+        else:
+            left = len(plan.new) - done
+            self.say(f"{done} imported and checked" + (f", {left} left to import" if left else ""), 8)
+        self.refresh()
+
     def matches(self, photo):
+        info = self.loader.info.get(photo.path)
+        for field, value in self.only.items():
+            if value is not None and (not info or info[field] != value):
+                return False
         f = self.filter
         if f is None:
             return True
@@ -611,7 +1220,10 @@ class Window(Gtk.Window):
         if self.apply(photo, old):
             self.undo.pop()
             if photo not in self.shown:
-                self.set_filter(self.filter if self.matches(photo) else None)
+                if self.matches(photo):
+                    self.set_filter(self.filter)
+                else:
+                    self.clear_filters()
             self.cur, self.follow = self.shown.index(photo), True
 
     def move(self, step):
@@ -692,6 +1304,10 @@ class Window(Gtk.Window):
                 self.close()
             elif plain == "z":
                 self.undo_last()
+            elif plain == "i":
+                Import(self)
+            elif plain == "comma":
+                Options(self, self)
             else:
                 return False
             self.refresh()
@@ -746,6 +1362,10 @@ class Window(Gtk.Window):
             self.info = not self.info
             if not self.info:
                 self.say("Press I to bring the bars back")
+        elif plain == "m":
+            self.settings["panel"] = not self.settings["panel"]
+            self.follow = True
+            self.remember()
         elif plain == "p":
             self.picks()
         elif plain == "o":
@@ -835,6 +1455,10 @@ class Window(Gtk.Window):
             self.paint_bar(cr, width, height)
         if self.info:
             height -= BAR
+        total = width
+        if self.settings["panel"]:
+            width -= SIDE
+            self.paint_details(cr, width, height)
         self.size = (width, height)
         self.hits, wants = [], []
         if not self.shown:
@@ -848,7 +1472,50 @@ class Window(Gtk.Window):
             self.paint_single(cr, width, height, wants)
         self.loader.want(list(dict.fromkeys(wants)))
         if self.help:
-            self.paint_help(cr, width, height)
+            self.paint_help(cr, total, height)
+
+    def paint_details(self, cr, x, height):
+        cr.save()
+        cr.set_source_rgb(*PANEL)
+        cr.rectangle(x, 0, SIDE, height)
+        cr.fill_preserve()
+        cr.clip()
+        photo = self.current()
+        info = photo and self.loader.info.get(photo.path)
+        if info:
+            w, h = info["size"]
+            exposure = "  ".join(filter(None, (info["shutter"], info["aperture"])))
+            rows = {"File": photo.path.name, "Taken": info["taken"], "Camera": info["camera"],
+                    "Lens": info["lens"], "Exposure": exposure, "ISO": info["iso"],
+                    "Focal length": info["focal"], "Compensation": info["bias"],
+                    "Size": f"{w} × {h}  ({w * h / 1e6:.1f} MP)",
+                    "File size": f"{info['bytes'] / 1e6:.1f} MB  {info['type']}",
+                    "Color": "" if info["bw"] is None else self.filter_name("bw", info["bw"]),
+                    "Location": "Saved in this photo" if info["gps"] else "",
+                    **read_credit(photo.path)}
+            y = 22
+            for name, value in rows.items():
+                if value:
+                    self.text(cr, name, x + 16, y, DIM, 11)
+                    for line in self.wrap(cr, value, SIDE - 32, 13):
+                        y += 17
+                        self.text(cr, line, x + 16, y, TEXT, 13)
+                    y += 25
+        elif photo:
+            self.text(cr, "No details", x + 16, 22, DIM, 12)
+        cr.restore()
+
+    @staticmethod
+    def wrap(cr, text, width, size):
+        """Break text into at most four lines that fit."""
+        cr.select_font_face("Sans")
+        cr.set_font_size(size)
+        lines = [""]
+        for word in re.findall(r"\S+\s*|\s+", text):
+            if lines[-1] and cr.text_extents(lines[-1] + word).width > width:
+                lines.append("")
+            lines[-1] += word
+        return lines[:4]
 
     def paint_grid(self, cr, width, height, wants):
         size = CELLS[self.cell]
@@ -1031,19 +1698,24 @@ class Window(Gtk.Window):
 
 
 def main():
-    if len(sys.argv) > 2 or sys.argv[1:2] in (["-h"], ["--help"]):
-        print(__doc__ + "\nUsage: snapstar [FOLDER]\n\n"
-              "Without FOLDER it opens the newest YYYY-MM folder in ~/Pictures.\n"
-              "Press ? in the app for the keys.")
+    args = sys.argv[1:]
+    if len(args) > 1 or args in (["-h"], ["--help"]):
+        print(__doc__ + "\nUsage: snapstar [FOLDER]\n       snapstar --import\n\n"
+              "Without FOLDER it opens the newest YYYY-MM folder in your library.\n"
+              "--import opens the import window straight away. Press ? in the app for the keys.")
         return
-    folder = Path(sys.argv[1]).expanduser().absolute() if sys.argv[1:] else default_folder()
-    if not folder.is_dir():
+    importing = args == ["--import"]
+    folder = Path(args[0]).expanduser().absolute() if args and not importing else None
+    if folder and not folder.is_dir():
         sys.exit(f"Not a folder: {folder}")
     if not Gtk.init_check()[0]:
         sys.exit("snapstar needs a graphical desktop.")
     GLib.set_prgname("snapstar")
     Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
-    Window(folder).show_all()
+    window = Window(folder)
+    window.show_all()
+    if importing:
+        Import(window)
     Gtk.main()
 
 
