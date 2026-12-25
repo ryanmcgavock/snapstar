@@ -59,6 +59,7 @@ Requires:   python3-gobject
 Requires:   python3-cairo
 Requires:   python3-pillow >= 10.2
 Requires:   gtk3
+Requires:   gobject-introspection
 Recommends: gvfs
 
 %description
