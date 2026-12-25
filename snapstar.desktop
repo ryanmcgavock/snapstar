@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=snapstar
+Comment=Rate and cull photos from the keyboard
+Exec=snapstar %f
+Icon=camera-photo
+Categories=Graphics;Photography;

@@ -11,13 +11,5 @@ apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 }
 mkdir -p "$bin" "$apps"
 install -m 755 snapstar "$bin/snapstar"
-cat > "$apps/snapstar.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=snapstar
-Comment=Rate and cull photos from the keyboard
-Exec="$bin/snapstar" %f
-Icon=camera-photo
-Categories=Graphics;Photography;
-EOF
+sed "s|^Exec=.*|Exec=\"$bin/snapstar\" %f|" snapstar.desktop > "$apps/snapstar.desktop"
 echo "Installed. Run: snapstar [FOLDER]"

@@ -1,8 +1,11 @@
 # snapstar
 
-A small, dark, keyboard-driven photo importer and culler for Linux. Import a
-camera card into monthly folders, give each photo 1-5 stars or reject it, then
-export the best ones at the right size for sharing.
+**Five stars, low effort.**
+
+A small, dark, keyboard-driven photo importer, culler, rater, tagger, rotater,
+cropper and exporter for Linux. Import a camera card into monthly folders, give
+each photo 1-5 stars or reject it, then export the best ones at the right size
+for sharing.
 
 ## Hello!
 
@@ -15,6 +18,11 @@ rate, edit and share photos with family and friends, without having to spend muc
 time at my PC. Hopefully this app helps others do the same.
 
 Feel free to use it or modify it to suit your needs. Cheers, and happy holidays!
+
+Taglines that didn't survive the cull:
+
+- *For photographers who peaked at the shutter button.*
+- *Straight out of the camera, straight to Grandma.*
 
 > **AI-generated software.** The code, tests and documentation here were written
 > by Claude, Anthropic's AI model, at the owner's direction. It is in the public
@@ -35,7 +43,24 @@ Feel free to use it or modify it to suit your needs. Cheers, and happy holidays!
 
 ## Install
 
-On Linux Mint, Ubuntu or Debian:
+### The lazy way
+
+Grab a package from [Releases](https://github.com/ryanmcgavock/snapstar/releases)
+and double-click it, or:
+
+```sh
+sudo apt install ./snapstar_*_all.deb     # Mint 22, Ubuntu 24.04, Debian 13 or newer
+sudo dnf install ./snapstar-*.noarch.rpm  # Fedora
+```
+
+> **Quality control notice:** the author is too lazy to test these properly. They
+> really should work, and "really should" is doing some heavy lifting there. If one
+> doesn't, [say so](https://github.com/ryanmcgavock/snapstar/issues), or take the
+> slightly less lazy way below.
+
+### The slightly less lazy way
+
+On Mint, Ubuntu or Debian:
 
 ```sh
 sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 python3-pil
@@ -45,6 +70,17 @@ cd snapstar
 ```
 
 This copies `snapstar` to `~/.local/bin` and adds it to the applications menu.
+Switching to a package later? Remove this copy first, or it will keep winning:
+
+```sh
+rm ~/.local/bin/snapstar ~/.local/share/applications/snapstar.desktop
+```
+
+### Rolling your own
+
+`./package.sh` builds both packages into `dist/`, or just one with
+`./package.sh deb` or `./package.sh rpm`. The tools it needs are listed at the
+top of the script.
 
 ## Use
 
