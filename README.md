@@ -14,7 +14,8 @@ copy the best ones into a folder to upload.
 - One Python file, using GTK 3 and Pillow
 - Imports from a card or folder, checks every copy and skips what it already has
 - Grid, single photo, filmstrip, compare 2 and compare 4
-- Filters by rating, camera, lens, black & white or file type
+- Tags, for one photo or everything shown
+- Filters by rating, tag, camera, lens, black & white or file type
 - Never modifies, moves or deletes a photo
 - Ratings are kept in `.xmp` files next to the photos, which darktable can read
 
@@ -53,6 +54,8 @@ clickable. Double-click a photo to enlarge it, and again to zoom.
 | `0` | Clear rating |
 | `U` | Undo |
 | `A` | Auto-advance on / off |
+| `T` | Add or remove tags |
+| `Shift` + `T` | Add the last tags again |
 | Arrows, `Page Up`, `Page Down`, `Home`, `End` | Move |
 | `Enter` | Single photo / back |
 | `G` | Grid (`+` and `-` change the size) |
@@ -82,18 +85,27 @@ The card is only read, and each copy is compared with its original.
 
 Options has other folder structures (such as year, day or camera), or you can
 write your own: `%Y/{camera}/%m` gives `2026/X100T/12`. It can also put the date
-and time in front of file names, and add your name, copyright and keywords to
+and time in front of file names, and add your name, copyright and tags to
 new photos. Those go in the `.xmp` file beside each photo, never in the photo.
 
 snapstar remembers what it has imported in `~/.local/share/snapstar`, so photos
-you have since moved to another drive are not imported again. If two different
-photos share a name, both are kept. Raw files and videos are imported but not
+you have since moved to another drive are not imported again. It also skips
+photos that are already anywhere in your library, even under another name, by
+comparing their contents. If two different photos share a name, both are kept. Raw files and videos are imported but not
 shown in the grid.
 
-## Ratings and darktable
+## Tags
+
+Press `T`, type one or more tags with commas between them, then `Enter`. Tags
+already used in the folder can be ticked with the mouse. To tag many photos at
+once, use the filters to show just those, then "Add to all photos shown". One
+undo takes back the whole step. The Filter menu can show one tag, or photos with
+no tags.
+
+## Ratings, tags and darktable
 
 `IMG.JPG` gets `IMG.JPG.xmp`, the same naming darktable uses. If that file
-already exists, only its rating changes and any darktable edits stay as they
+already exists, only its rating or tags change and any darktable edits stay as they
 are. Rejected photos have a rating of -1.
 
 darktable reads these files when it imports a folder. For photos already in its

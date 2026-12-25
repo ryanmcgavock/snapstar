@@ -92,6 +92,41 @@ class Ratings(TempDir):
         self.assertEqual(snapstar.sidecar(photo).read_text(), "<rdf:Description")
 
 
+class Tags(TempDir):
+    def test_typing(self):
+        self.assertEqual(snapstar.split_tags(" Trip , trip,, big  sky,"), ["Trip", "big sky"])
+
+    def test_round_trip_keeps_rating(self):
+        photo = self.photo()
+        snapstar.write_tags(photo, [])
+        self.assertFalse(snapstar.sidecar(photo).exists())
+        for tags in (["a & <b>", "café"], ["x"], []):
+            snapstar.write_rating(photo, 4)
+            snapstar.write_tags(photo, tags)
+            now = snapstar.Photo(photo)
+            self.assertEqual((now.tags, now.rating), (tags, 4))
+
+    def test_first_release_sidecar(self):
+        photo = self.photo()
+        snapstar.sidecar(photo).write_text(
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            '<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3"/></rdf:RDF></x:xmpmeta>')
+        snapstar.write_tags(photo, ["a"])
+        now = snapstar.Photo(photo)
+        self.assertEqual((now.tags, now.rating), (["a"], 3))
+
+    def test_darktable_edits_and_hierarchy(self):
+        both = """   <dc:subject xmlns:dc="http://purl.org/dc/elements/1.1/"><rdf:Bag><rdf:li>cat</rdf:li><rdf:li>dog</rdf:li></rdf:Bag></dc:subject>
+   <lr:hierarchicalSubject xmlns:lr="http://ns.adobe.com/lightroom/1.0/"><rdf:Bag><rdf:li>pets|cat</rdf:li><rdf:li>pets|dog</rdf:li></rdf:Bag></lr:hierarchicalSubject>
+"""
+        text = DARKTABLE.replace("   <darktable:history>", both + "   <darktable:history>")
+        new = snapstar.with_tags(text, ["cat", "fish"])
+        self.assertEqual(snapstar.tags_in(new), ["cat", "fish"])
+        self.assertEqual(snapstar.tags_in(new, "lr:hierarchicalSubject"), ["pets|cat", "fish"])
+        self.assertEqual(ET.canonicalize(snapstar.with_tags(new, []), strip_text=True),
+                         ET.canonicalize(DARKTABLE, strip_text=True))
+
+
 class Files(TempDir):
     def test_scan_order_and_types(self):
         for name, when in (("b.JPG", 1), ("a.jpg", 2), ("c.png", 3)):
@@ -200,16 +235,30 @@ class Importing(TempDir):
         snapstar.ImportPlan(self.card, self.settings).run()
         self.assertEqual(self.tree(), ["2026-12/A.JPG", "2026-12/A_1.JPG"])
 
+    def test_duplicates_anywhere(self):
+        a = self.shoot("1/A.JPG", "2026:12:01 10:00:00", colour=10)
+        b = self.shoot("1/B.JPG", "2026:12:01 11:00:00", colour=99)
+        (self.card / "DCIM/2").mkdir()
+        (self.card / "DCIM/2/A copy.JPG").write_bytes(a.read_bytes())  # twice on the card
+        old = self.lib / "holiday/renamed.jpg"  # already in the library, under another name
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b.read_bytes())
+        plan = snapstar.ImportPlan(self.card, self.settings)
+        self.assertEqual((plan.total, len(plan.new), len(plan.known)), (3, 1, 2))
+        plan.run()
+        self.assertEqual(self.tree(), ["2026-12/A.JPG", "holiday/renamed.jpg"])
+
     def test_structure_names_and_credit(self):
         photo = self.shoot("1/A.JPG", "2026:12:01 10:20:30", camera="GR/III")
         self.settings |= {"folders": "{camera}/%Y", "rename": True, "creator": "A & B",
-                          "copyright": "CC0", "keywords": "one, two,"}
+                          "copyright": "CC0", "tags": "one, two,"}
         snapstar.ImportPlan(self.card, self.settings).run()
         name = "GR-III/2026/20261201_102030_A.JPG"
         self.assertEqual(self.tree(), [name, name + ".xmp"])
         new = self.lib / name
         self.assertEqual(new.read_bytes(), photo.read_bytes())
-        expected = {"Creator": "A & B", "Copyright": "CC0", "Keywords": "one, two"}
+        expected = {"Creator": "A & B", "Copyright": "CC0"}
+        self.assertEqual(snapstar.Photo(new).tags, ["one", "two"])
         self.assertEqual(snapstar.read_credit(new), expected)
         snapstar.write_rating(new, 4)
         self.assertEqual((snapstar.read_rating(new), snapstar.read_credit(new)), (4, expected))

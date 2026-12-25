@@ -21,7 +21,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter, OrderedDict
 from datetime import datetime
 from pathlib import Path
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, unescape
 
 import cairo
 import gi
@@ -54,7 +54,7 @@ LOG = xdg("XDG_DATA_HOME", ".local/share") / "imported.tsv"
 
 MONTHLY = "%Y-%m"
 DEFAULTS = {"library": "", "folders": MONTHLY, "rename": False, "creator": "", "copyright": "",
-            "keywords": "", "panel": False, "last": ""}
+            "tags": "", "recent_tags": [], "panel": False, "last": ""}
 
 
 def load_settings():
@@ -99,11 +99,18 @@ def sidecar(photo):
     return photo.with_name(photo.name + ".xmp")
 
 
-def read_rating(photo):
+def read_sidecar(photo):
     try:
-        text = sidecar(photo).read_text(encoding="utf-8")
+        return sidecar(photo).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return 0
+        return ""
+
+
+def read_rating(photo):
+    return rating_in(read_sidecar(photo))
+
+
+def rating_in(text):
     m = RATING_ATTR.search(text)
     value = int(m[3]) if m else int(m[2]) if (m := RATING_ELEM.search(text)) else 0
     return max(REJECT, min(5, value))
@@ -121,6 +128,62 @@ def with_rating(text, rating):
         raise ValueError("sidecar has no rdf:Description")
     ET.fromstring(new.encode("utf-8"))  # never replace a sidecar with broken XML
     return new
+
+
+# Tags are the dc:subject list. Lightroom and darktable also keep a hierarchical copy of it.
+TAG_LISTS = {name: re.compile(rf"[ \t]*<{name}\b[^>]*>\s*<rdf:(Bag|Seq)>(.*?)</rdf:\1>\s*</{name}>\n?", re.S)
+             for name in ("dc:subject", "lr:hierarchicalSubject")}
+TAG_ITEM = re.compile(r"<rdf:li\b[^>]*>(.*?)</rdf:li>", re.S)
+
+
+def split_tags(text):
+    """Tags typed with commas between them, without blanks or repeats."""
+    tags = {}
+    for tag in text.split(","):
+        tag = " ".join(tag.split())
+        tags.setdefault(tag.casefold(), tag)
+    tags.pop("", None)
+    return list(tags.values())
+
+
+def tags_in(text, name="dc:subject"):
+    found = TAG_LISTS[name].search(text)
+    return [unescape(item.strip()) for item in TAG_ITEM.findall(found[2])] if found else []
+
+
+def with_tags(text, tags):
+    """Return sidecar text with only its tags changed."""
+    gone = set(tags_in(text)) - set(tags)
+    old = tags_in(text, "lr:hierarchicalSubject")
+    paths = [path for path in old if path.split("|")[-1] not in gone]
+    known = {path.split("|")[-1] for path in paths}
+    if old:
+        paths += [tag for tag in tags if tag not in known]
+    for name, values in (("lr:hierarchicalSubject", paths), ("dc:subject", tags)):
+        text = TAG_LISTS[name].sub("", text)
+        if not values:
+            continue
+        prefix, uri = name.split(":")[0], {"dc": "http://purl.org/dc/elements/1.1/",
+                                           "lr": "http://ns.adobe.com/lightroom/1.0/"}[name[:2]]
+        ns = "" if f"xmlns:{prefix}=" in text else f' xmlns:{prefix}="{uri}"'
+        rows = "".join(f"<rdf:li>{escape(value)}</rdf:li>" for value in values)
+        block = f"\n   <{name}{ns}><rdf:Bag>{rows}</rdf:Bag></{name}>\n"
+        text, n = re.subn(r"(<rdf:Description\b[^>]*?)\s*/>",
+                          lambda m: f"{m[1]}>{block}  </rdf:Description>", text, count=1)
+        if not n:
+            text, n = re.subn(r"<rdf:Description\b[^>]*>\n?", lambda m: m[0].rstrip() + block, text, count=1)
+        if not n:
+            raise ValueError("sidecar has no rdf:Description")
+    ET.fromstring(text.encode("utf-8"))
+    return text
+
+
+def write_tags(photo, tags):
+    path = sidecar(photo)
+    if not path.exists() and not tags:
+        return
+    text = path.read_text(encoding="utf-8") if path.exists() else NEW_SIDECAR.format(0, "")
+    write_atomic(path, with_tags(text, tags).encode("utf-8"))
 
 
 def write_atomic(path, data):
@@ -147,33 +210,33 @@ def write_rating(photo, rating):
 
 
 def credit_xml(settings):
-    """Sidecar elements for the creator, copyright and keywords in settings."""
+    """Sidecar elements for the creator, copyright and tags in settings."""
     def items(field, kind, values, lang=""):
         rows = "".join(f"<rdf:li{lang}>{escape(v)}</rdf:li>" for v in values if v)
         return f"\n   <dc:{field}><rdf:{kind}>{rows}</rdf:{kind}></dc:{field}>" if rows else ""
     return (items("creator", "Seq", [settings["creator"].strip()])
             + items("rights", "Alt", [settings["copyright"].strip()], ' xml:lang="x-default"')
-            + items("subject", "Bag", [k.strip() for k in settings["keywords"].split(",")]))
+            + items("subject", "Bag", split_tags(settings["tags"])))
 
 
 def read_credit(photo):
-    """The creator, copyright and keywords in a photo's sidecar, as text."""
+    """The creator and copyright in a photo's sidecar."""
     try:
         root = ET.fromstring(sidecar(photo).read_bytes())
     except (OSError, ET.ParseError):
         return {}
     dc, li = "{http://purl.org/dc/elements/1.1/}", "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}li"
     found = {name: ", ".join(e.text for e in root.iterfind(f".//{dc}{field}//{li}") if e.text)
-             for name, field in (("Creator", "creator"), ("Copyright", "rights"), ("Keywords", "subject"))}
+             for name, field in (("Creator", "creator"), ("Copyright", "rights"))}
     return {name: text for name, text in found.items() if text}
 
 
 class Photo:
-    __slots__ = ("path", "rating")
+    __slots__ = ("path", "rating", "tags")
 
     def __init__(self, path):
-        self.path = path
-        self.rating = read_rating(path)
+        text = read_sidecar(path)
+        self.path, self.rating, self.tags = path, rating_in(text), tags_in(text)
 
 
 def scan(folder):
@@ -305,18 +368,21 @@ def sha(path):
         return hashlib.file_digest(f, "sha256").digest()
 
 
-def pick_target(src, folder, name, claimed):
-    """(path, already there). Never a path that holds a different file."""
+def free_name(folder, name, claimed):
+    """A path in folder that no other file has or is about to get."""
     stem, ext = os.path.splitext(name)
-    n = 0
-    while True:
-        dst = folder / (f"{stem}_{n}{ext}" if n else name)
-        if dst not in claimed:
-            if not dst.exists():
-                return dst, False
-            if dst.stat().st_size == src.stat().st_size and sha(dst) == sha(src):
-                return dst, True
+    path, n = folder / name, 0
+    while path in claimed or path.exists():
         n += 1
+        path = folder / f"{stem}_{n}{ext}"
+    return path
+
+
+def remember_imports(keys):
+    if keys:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as log:
+            log.writelines(key + "\n" for key in keys)
 
 
 def copy_verified(src, dst):
@@ -346,6 +412,20 @@ class ImportPlan:
                        if not name.startswith(".") and os.path.splitext(name)[1].lower() in IMPORTABLE)
         seen = set(LOG.read_text(encoding="utf-8").splitlines()) if LOG.exists() else set()
         self.new, self.known, self.total, claimed = [], [], len(files), set()
+        have = {}  # every file in the library and in this import, by size
+        for folder, inside, names in os.walk(dest):
+            inside[:] = [d for d in inside if d != UPLOAD and not d.startswith(".")]
+            for name in names:
+                if os.path.splitext(name)[1].lower() in IMPORTABLE:
+                    path = Path(folder, name)
+                    have.setdefault(path.stat().st_size, []).append(path)
+        hashes = {}
+
+        def same(a, b):
+            for path in (a, b):
+                if path not in hashes:
+                    hashes[path] = sha(path)
+            return hashes[a] == hashes[b]
         for src in files:
             if cancel.is_set():
                 return
@@ -353,10 +433,16 @@ class ImportPlan:
             key = f"{src.name}\t{src.stat().st_size}\t{when:%Y-%m-%d %H:%M:%S}"
             if key in seen:
                 continue
+            twins = have.setdefault(src.stat().st_size, [])
+            if any(same(src, twin) for twin in twins):  # whatever it is called, wherever it is
+                self.known.append(key)
+                continue
+            twins.append(src)
             name = f"{when:%Y%m%d_%H%M%S}_{src.name}" if settings["rename"] else src.name
-            dst, there = pick_target(src, dest / subfolder(settings["folders"], when, camera), name, claimed)
+            dst = free_name(dest / subfolder(settings["folders"], when, camera), name, claimed)
             claimed.add(dst)
-            (self.known if there else self.new).append((src, dst, key))
+            self.new.append((src, dst, key))
+        remember_imports(self.known)
         self.bytes = sum(src.stat().st_size for src, _, _ in self.new)
         self.folders = Counter(dst.parent for _, dst, _ in self.new)
 
@@ -367,24 +453,20 @@ class ImportPlan:
             space = space.parent
         if self.bytes + 500_000_000 > shutil.disk_usage(space).free:
             raise OSError("Not enough free space for these photos")
-        LOG.parent.mkdir(parents=True, exist_ok=True)
         credit = credit_xml(self.settings)
         done = 0
-        with open(LOG, "a", encoding="utf-8") as log:
-            log.writelines(key + "\n" for _, _, key in self.known)
-            for src, dst, key in self.new:
-                if self.cancel.is_set():
-                    break
-                copy_verified(src, dst)
-                if not sidecar(dst).exists():
-                    if sidecar(src).exists():
-                        shutil.copy2(sidecar(src), sidecar(dst))
-                    elif credit:
-                        write_atomic(sidecar(dst), NEW_SIDECAR.format(0, credit).encode("utf-8"))
-                log.write(key + "\n")
-                log.flush()
-                done += 1
-                progress(done)
+        for src, dst, key in self.new:
+            if self.cancel.is_set():
+                break
+            copy_verified(src, dst)
+            if not sidecar(dst).exists():
+                if sidecar(src).exists():
+                    shutil.copy2(sidecar(src), sidecar(dst))
+                elif credit:
+                    write_atomic(sidecar(dst), NEW_SIDECAR.format(0, credit).encode("utf-8"))
+            remember_imports([key])
+            done += 1
+            progress(done)
         return done
 
 
@@ -594,7 +676,7 @@ CSS = b"""
 """
 VIEWS = {"grid": "Grid", "single": "Single photo", "film": "Filmstrip",
          "pair": "Compare 2", "quad": "Compare 4"}
-FILTERS = {"camera": "Camera", "lens": "Lens", "bw": "Color", "type": "File type"}
+FILTERS = {"camera": "Camera", "lens": "Lens", "bw": "Color", "type": "File type", "tag": "Tags"}
 FOLDERS = {MONTHLY: "Month", "%Y/%Y-%m": "Year / month", "%Y-%m-%d": "Day",
            "%Y-%m/%Y-%m-%d": "Month / day", "%Y": "Year", "{camera}/%Y-%m": "Camera / month",
            "%Y-%m/{camera}": "Month / camera"}
@@ -605,6 +687,7 @@ CELLS = [110, 150, 200, 270, 360, 480]
 HELP = [
     ("Rate", [("1 – 5", "stars"), ("X", "reject"), ("0", "clear rating"),
               ("U", "undo"), ("A", "auto-advance on / off")]),
+    ("Tag", [("T", "add or remove tags"), ("Shift + T", "add the last tags again")]),
     ("Move", [("Arrow keys", "previous / next"), ("Page Up / Down", "jump a page"),
               ("Home / End", "first / last")]),
     ("View", [("Enter", "single photo / back"), ("G", "grid"), ("+ / -", "grid size"),
@@ -657,6 +740,7 @@ ICONS = {
     "filter": [("line", 2, 4, 14, 4), ("line", 4.5, 8, 11.5, 8), ("line", 7, 12, 9, 12)],
     "details": [("box", 1.5, 2.5, 13, 11), ("line", 10, 2.5, 10, 13.5), ("line", 12, 6, 12.6, 6),
                 ("line", 12, 9, 12.6, 9)],
+    "tag": [("line", 2, 8, 2, 2, 8, 2, 14, 8, 8, 14, 2, 8), ("dot", 5.2, 5.2, 1.1)],
     "options": [("line", 2, 5, 7, 5), ("ring", 9, 5, 2), ("line", 11, 5, 14, 5),
                 ("line", 2, 11, 3.5, 11), ("ring", 5.5, 11, 2), ("line", 7.5, 11, 14, 11)],
     "keys": [("box", 1, 3.5, 14, 9), ("dot", 4.5, 6.7, 0.9), ("dot", 8, 6.7, 0.9), ("dot", 11.5, 6.7, 0.9),
@@ -772,10 +856,10 @@ class Options(Dialog):
         self.example = self.note()
         self.creator = Gtk.Entry(text=now["creator"], placeholder_text="Your name")
         self.copyright = Gtk.Entry(text=now["copyright"], placeholder_text="© Your name, CC BY 4.0 …")
-        self.keywords = Gtk.Entry(text=now["keywords"], placeholder_text="family, holiday")
+        self.tags = Gtk.Entry(text=now["tags"], placeholder_text="family, holiday")
         self.row("Creator", self.creator)
         self.row("Copyright", self.copyright)
-        self.row("Keywords", self.keywords)
+        self.row("Tags", self.tags)
         self.note().set_text("These are added to photos as you import them, in the .xmp file beside "
                              "each one. Leave them empty to add nothing.")
         _, self.save_button = self.buttons(("Cancel", self.close, False), ("Save", self.save, True))
@@ -819,7 +903,7 @@ class Options(Dialog):
         self.main.settings.update(
             library=self.library, folders=self.pattern.get_text().strip(), rename=self.rename.get_active(),
             creator=self.creator.get_text(), copyright=self.copyright.get_text(),
-            keywords=self.keywords.get_text())
+            tags=self.tags.get_text())
         self.main.remember()
         self.close()
         self.on_saved()
@@ -914,6 +998,8 @@ class Import(Dialog):
             self.plan = result
             n = len(result.new)
             lines = [f"{result.total} on the card or folder, {n} new ({result.bytes / 1e9:.2f} GB)"]
+            if result.total > n:
+                lines[0] += f", {result.total - n} already imported"
             shown = sorted(result.folders.items())
             root = library(settings)
             lines += [f"    {count}  →  {folder.relative_to(root)}" for folder, count in shown[:8]]
@@ -980,6 +1066,69 @@ class Import(Dialog):
         threading.Thread(target=work).start()  # not a daemon: finish the current file on quit
 
 
+class Tagger(Gtk.Popover):
+    """Add tags by typing, or switch the folder's tags on and off with the mouse."""
+
+    def __init__(self, app, button):
+        super().__init__(relative_to=button)
+        self.app, self.photo = app, None
+        self.get_style_context().add_class("dialog")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=30)
+        self.entry = Gtk.Entry(placeholder_text="Type tags, then Enter", width_chars=30)
+        self.entry.set_tooltip_text("Separate several tags with commas")
+        self.known = Gtk.ListStore(str)
+        completion = Gtk.EntryCompletion(model=self.known, inline_completion=True, popup_completion=False)
+        completion.set_text_column(0)
+        self.entry.set_completion(completion)
+        self.entry.connect("activate", lambda _: self.add_typed([self.photo]))
+        self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                    max_content_height=260)
+        scroll.add(self.list)
+        self.everyone = Gtk.Button()
+        self.everyone.connect("clicked", lambda _: self.add_typed(app.shown[:]))
+        for widget in (self.title, self.entry, scroll, self.everyone):
+            box.pack_start(widget, False, False, 0)
+        box.show_all()
+        self.add(box)
+        self.connect("closed", lambda _: app.refresh())
+
+    def open(self):
+        self.photo = self.app.current()
+        if not self.photo:
+            return self.app.say("No photo to tag")
+        self.title.set_text(f"Tags for {self.photo.path.name}")
+        self.entry.set_text("")
+        self.everyone.set_label(f"Add to all {len(self.app.shown)} photos shown")
+        for child in self.list.get_children():
+            self.list.remove(child)
+        here = Counter(tag for photo in self.app.photos for tag in photo.tags)
+        self.known.clear()
+        for tag in dict.fromkeys([*here, *self.app.settings["recent_tags"]]):
+            self.known.append([tag])
+        for tag in sorted(here, key=str.casefold):
+            check = Gtk.CheckButton(label=tag, active=tag in self.photo.tags)
+            check.connect("toggled", self.on_check, tag)
+            self.list.pack_start(check, False, False, 1)
+        self.list.show_all()
+        self.popup()
+        self.entry.grab_focus()
+
+    def on_check(self, check, tag):
+        tags = [t for t in self.photo.tags if t != tag] + [tag] * check.get_active()
+        self.app.change([(self.photo, "tags", tags)])
+        self.app.refresh()
+
+    def add_typed(self, photos):
+        tags = split_tags(self.entry.get_text())
+        if tags:
+            self.app.add_tags(photos, tags)
+            self.popdown()
+        elif len(photos) == 1:
+            self.popdown()
+
+
 class Window(Gtk.Window):
     def __init__(self, folder=None):
         super().__init__(title="snapstar")
@@ -1002,7 +1151,7 @@ class Window(Gtk.Window):
         self.connect("destroy", Gtk.main_quit)
 
         self.loader = Loader(self.area.queue_draw, self.indexed)
-        self.only = dict.fromkeys(FILTERS)
+        self.only, self.last_tags = dict.fromkeys(FILTERS), []
         self.view, self.back = "grid", "grid"
         self.cell = 2
         self.scroll, self.follow = 0, True
@@ -1091,6 +1240,8 @@ class Window(Gtk.Window):
         button("larger", "", "Larger grid (+)", lambda: self.resize_grid(1))
         button("keys", "Keys", "Show the keys (?)", press("question"), end=True)
         button("options", "Options", "Where and how to import (Ctrl+,)", lambda: Options(self, self), end=True)
+        self.tag_button = button("tag", "Tags", "Add or remove tags (T)", lambda: self.tagger.open(), end=True)
+        self.tagger = Tagger(self, self.tag_button)
         button("details", "Details", "Show or hide photo details (M)", press("m"), end=True)
         button("picks", "Copy picks", f"Copy {PICK}+ star photos to “{UPLOAD}” (P)", self.picks, end=True)
         button("undo", "Undo", "Undo the last rating (U)", self.undo_last, end=True)
@@ -1122,6 +1273,8 @@ class Window(Gtk.Window):
     def filter_name(field, value):
         if field == "bw":
             return "Black & white" if value else "Color"
+        if field == "tag":
+            return value or "No tags"
         return value or "Unknown"
 
     def fill_filter_menu(self):
@@ -1138,7 +1291,10 @@ class Window(Gtk.Window):
             return item
         info = list(self.loader.info.values())
         for field, title in FILTERS.items():
-            counts = Counter(i[field] for i in info if i[field] is not None)
+            if field == "tag":
+                counts = Counter(tag for p in self.photos for tag in p.tags or [""])
+            else:
+                counts = Counter(i[field] for i in info if i[field] is not None)
             if not any(counts) and field != "bw":
                 continue
             inside = Gtk.Menu()
@@ -1226,7 +1382,12 @@ class Window(Gtk.Window):
     def matches(self, photo):
         info = self.loader.info.get(photo.path)
         for field, value in self.only.items():
-            if value is not None and (not info or info[field] != value):
+            if value is None:
+                continue
+            if field == "tag":
+                if value not in photo.tags and (value or photo.tags):
+                    return False
+            elif not info or info[field] != value:
                 return False
         f = self.filter
         if f is None:
@@ -1242,37 +1403,66 @@ class Window(Gtk.Window):
 
     def rate(self, value):
         photo = self.current()
-        if not photo:
-            return
-        if self.apply(photo, value):
-            self.undo.append((photo, self.old))
-            if not self.matches(photo):  # it leaves the list, so the next one moves up
-                self.shown.remove(photo)
-                self.cur = max(0, min(self.cur, len(self.shown) - 1))
-            elif self.advance:
-                self.move(1)
+        if photo and self.change([(photo, "rating", value)]) and self.advance and photo in self.shown:
+            self.move(1)
 
-    def apply(self, photo, value):
-        self.old = photo.rating
-        try:
-            write_rating(photo.path, value)
-        except (OSError, ValueError, ET.ParseError) as e:
-            self.say(f"Rating not saved: {e}")
-            return False
-        photo.rating = value
-        return True
+    def add_tags(self, photos, tags):
+        """Add tags to photos, and remember them for next time."""
+        changes = []
+        for photo in photos:
+            have = {tag.casefold() for tag in photo.tags}
+            new = [tag for tag in tags if tag.casefold() not in have]
+            if new:
+                changes.append((photo, "tags", photo.tags + new))
+        self.settings["recent_tags"] = list(dict.fromkeys(tags + self.settings["recent_tags"]))[:50]
+        self.last_tags = tags
+        self.remember()
+        if self.change(changes):
+            many = "1 photo" if len(changes) == 1 else f"{len(changes)} photos"
+            self.say(f"Tagged {many}: {', '.join(tags)}")
+        elif not changes:
+            self.say("Already tagged: " + ", ".join(tags))
+
+    def change(self, changes):
+        """Save new ratings or tags as one step that can be undone. True if all were saved."""
+        before = self.apply(changes)
+        if before:
+            self.undo.append(before)
+            for photo, _, _ in before:
+                if not self.matches(photo) and photo in self.shown:  # the next photo moves up
+                    self.cur -= self.shown.index(photo) < self.cur
+                    self.shown.remove(photo)
+            self.cur = max(0, min(self.cur, len(self.shown) - 1))
+        return bool(before) and len(before) == len(changes)
+
+    def apply(self, changes):
+        """Write (photo, "rating" or "tags", value) changes. Returns what would undo them."""
+        before = []
+        for photo, field, value in changes:
+            try:
+                (write_tags if field == "tags" else write_rating)(photo.path, value)
+            except (OSError, ValueError, ET.ParseError) as e:
+                self.say(f"Not saved: {e}", 8)
+                break
+            before.append((photo, field, getattr(photo, field)))
+            setattr(photo, field, value)
+        if any(field == "tags" for _, field, _ in before):
+            GLib.idle_add(self.fill_filter_menu)
+        return before
 
     def undo_last(self):
         if not self.undo:
             return self.say("Nothing to undo")
-        photo, old = self.undo[-1]
-        if self.apply(photo, old):
-            self.undo.pop()
-            if photo not in self.shown:
-                if self.matches(photo):
-                    self.set_filter(self.filter)
-                else:
-                    self.clear_filters()
+        step = self.undo.pop()
+        undone = self.apply(step)
+        if len(undone) < len(step):
+            self.undo.append(step[len(undone):])
+        if undone:
+            photo = undone[0][0]
+            if self.matches(photo):
+                self.set_filter(self.filter)
+            else:
+                self.clear_filters()
             self.cur, self.follow = self.shown.index(photo), True
 
     def move(self, step):
@@ -1342,6 +1532,8 @@ class Window(Gtk.Window):
             self.open(Path(folder))
 
     def on_key(self, _widget, event):
+        if self.tagger.get_visible():
+            return False  # typing a tag, not using hotkeys
         # Look the key up without Shift, so Shift+3 is still "3" on any layout.
         found, key, *_ = Gdk.Keymap.get_for_display(self.get_display()).translate_keyboard_state(
             event.hardware_keycode, Gdk.ModifierType(0), event.group)
@@ -1411,6 +1603,13 @@ class Window(Gtk.Window):
             self.info = not self.info
             if not self.info:
                 self.say("Press I to bring the bars back")
+        elif plain == "t" and shift:
+            if self.last_tags and self.current():
+                self.add_tags([self.current()], self.last_tags)
+            else:
+                self.say("No tags to repeat yet: press T first")
+        elif plain == "t":
+            self.tagger.open()
         elif plain == "m":
             self.settings["panel"] = not self.settings["panel"]
             self.follow = True
@@ -1541,7 +1740,7 @@ class Window(Gtk.Window):
                     "File size": f"{info['bytes'] / 1e6:.1f} MB  {info['type']}",
                     "Color": "" if info["bw"] is None else self.filter_name("bw", info["bw"]),
                     "Location": "Saved in this photo" if info["gps"] else "",
-                    **read_credit(photo.path)}
+                    "Tags": ", ".join(photo.tags), **read_credit(photo.path)}
             y = 22
             for name, value in rows.items():
                 if value:
@@ -1690,7 +1889,8 @@ class Window(Gtk.Window):
         cr.save()
         cr.rectangle(0, height - BAR, width / 2 - 90, BAR)
         cr.clip()
-        self.text(cr, self.message or (photo.path.name if photo else ""), 10, y, TEXT, 12)
+        name = photo.path.name + "".join(f"   #{tag}" for tag in photo.tags) if photo else ""
+        self.text(cr, self.message or name, 10, y, TEXT, 12)
         cr.restore()
         if photo:
             self.paint_controls(cr, photo.rating, width / 2, y)
