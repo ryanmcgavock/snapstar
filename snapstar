@@ -88,7 +88,7 @@ NEW_SIDECAR = """<?xml version="1.0" encoding="UTF-8"?>
   <rdf:Description rdf:about=""
     xmlns:xmp="http://ns.adobe.com/xap/1.0/"
     xmlns:dc="http://purl.org/dc/elements/1.1/"
-   xmp:Rating="{}">{}
+   xmp:Rating="{}">
   </rdf:Description>
  </rdf:RDF>
 </x:xmpmeta>
@@ -130,10 +130,14 @@ def with_rating(text, rating):
     return new
 
 
-# Tags are the dc:subject list. Lightroom and darktable also keep a hierarchical copy of it.
-TAG_LISTS = {name: re.compile(rf"[ \t]*<{name}\b[^>]*>\s*<rdf:(Bag|Seq)>(.*?)</rdf:\1>\s*</{name}>\n?", re.S)
-             for name in ("dc:subject", "lr:hierarchicalSubject")}
-TAG_ITEM = re.compile(r"<rdf:li\b[^>]*>(.*?)</rdf:li>", re.S)
+# Sidecar lists: element, kind of list, and attributes of its items. Lightroom and darktable
+# keep a second, hierarchical copy of the tags.
+LISTS = {"tags": ("dc:subject", "Bag", ""), "paths": ("lr:hierarchicalSubject", "Bag", ""),
+         "creator": ("dc:creator", "Seq", ""), "copyright": ("dc:rights", "Alt", ' xml:lang="x-default"')}
+SPACES = {"dc": "http://purl.org/dc/elements/1.1/", "lr": "http://ns.adobe.com/lightroom/1.0/"}
+FOUND = {field: re.compile(rf"[ \t]*<{name}\b[^>]*>\s*<rdf:(Bag|Seq|Alt)>(.*?)</rdf:\1>\s*</{name}>\n?", re.S)
+         for field, (name, _, _) in LISTS.items()}
+ITEM = re.compile(r"<rdf:li\b[^>]*>(.*?)</rdf:li>", re.S)
 
 
 def split_tags(text):
@@ -146,28 +150,19 @@ def split_tags(text):
     return list(tags.values())
 
 
-def tags_in(text, name="dc:subject"):
-    found = TAG_LISTS[name].search(text)
-    return [unescape(item.strip()) for item in TAG_ITEM.findall(found[2])] if found else []
+def list_in(text, field):
+    found = FOUND[field].search(text)
+    return [unescape(item.strip()) for item in ITEM.findall(found[2])] if found else []
 
 
-def with_tags(text, tags):
-    """Return sidecar text with only its tags changed."""
-    gone = set(tags_in(text)) - set(tags)
-    old = tags_in(text, "lr:hierarchicalSubject")
-    paths = [path for path in old if path.split("|")[-1] not in gone]
-    known = {path.split("|")[-1] for path in paths}
-    if old:
-        paths += [tag for tag in tags if tag not in known]
-    for name, values in (("lr:hierarchicalSubject", paths), ("dc:subject", tags)):
-        text = TAG_LISTS[name].sub("", text)
-        if not values:
-            continue
-        prefix, uri = name.split(":")[0], {"dc": "http://purl.org/dc/elements/1.1/",
-                                           "lr": "http://ns.adobe.com/lightroom/1.0/"}[name[:2]]
-        ns = "" if f"xmlns:{prefix}=" in text else f' xmlns:{prefix}="{uri}"'
-        rows = "".join(f"<rdf:li>{escape(value)}</rdf:li>" for value in values)
-        block = f"\n   <{name}{ns}><rdf:Bag>{rows}</rdf:Bag></{name}>\n"
+def with_list(text, field, values):
+    """Return sidecar text with one of its lists replaced."""
+    text = FOUND[field].sub("", text)
+    if values:
+        name, kind, attributes = LISTS[field]
+        prefix = name.split(":")[0]
+        rows = "".join(f"<rdf:li{attributes}>{escape(value)}</rdf:li>" for value in values)
+        block = f'\n   <{name} xmlns:{prefix}="{SPACES[prefix]}"><rdf:{kind}>{rows}</rdf:{kind}></{name}>\n'
         text, n = re.subn(r"(<rdf:Description\b[^>]*?)\s*/>",
                           lambda m: f"{m[1]}>{block}  </rdf:Description>", text, count=1)
         if not n:
@@ -178,12 +173,27 @@ def with_tags(text, tags):
     return text
 
 
-def write_tags(photo, tags):
+def with_tags(text, tags):
+    """Return sidecar text with only its tags changed."""
+    paths = list_in(text, "paths")
+    if paths:
+        gone = set(list_in(text, "tags")) - set(tags)
+        paths = [path for path in paths if path.split("|")[-1] not in gone]
+        known = {path.split("|")[-1] for path in paths}
+        text = with_list(text, "paths", paths + [tag for tag in tags if tag not in known])
+    return with_list(text, "tags", tags)
+
+
+def write_field(photo, field, value):
+    """Save a photo's rating, tags, creator or copyright."""
+    if field == "rating":
+        return write_rating(photo, value)
     path = sidecar(photo)
-    if not path.exists() and not tags:
+    if not path.exists() and not value:
         return
-    text = path.read_text(encoding="utf-8") if path.exists() else NEW_SIDECAR.format(0, "")
-    write_atomic(path, with_tags(text, tags).encode("utf-8"))
+    text = path.read_text(encoding="utf-8") if path.exists() else NEW_SIDECAR.format(0)
+    text = with_tags(text, value) if field == "tags" else with_list(text, field, [value] if value else [])
+    write_atomic(path, text.encode("utf-8"))
 
 
 def write_atomic(path, data):
@@ -205,38 +215,26 @@ def write_rating(photo, rating):
     elif rating == 0:
         return
     else:
-        text = NEW_SIDECAR.format(rating, "")
+        text = NEW_SIDECAR.format(rating)
     write_atomic(path, text.encode("utf-8"))
 
 
-def credit_xml(settings):
-    """Sidecar elements for the creator, copyright and tags in settings."""
-    def items(field, kind, values, lang=""):
-        rows = "".join(f"<rdf:li{lang}>{escape(v)}</rdf:li>" for v in values if v)
-        return f"\n   <dc:{field}><rdf:{kind}>{rows}</rdf:{kind}></dc:{field}>" if rows else ""
-    return (items("creator", "Seq", [settings["creator"].strip()])
-            + items("rights", "Alt", [settings["copyright"].strip()], ' xml:lang="x-default"')
-            + items("subject", "Bag", split_tags(settings["tags"])))
-
-
-def read_credit(photo):
-    """The creator and copyright in a photo's sidecar."""
-    try:
-        root = ET.fromstring(sidecar(photo).read_bytes())
-    except (OSError, ET.ParseError):
-        return {}
-    dc, li = "{http://purl.org/dc/elements/1.1/}", "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}li"
-    found = {name: ", ".join(e.text for e in root.iterfind(f".//{dc}{field}//{li}") if e.text)
-             for name, field in (("Creator", "creator"), ("Copyright", "rights"))}
-    return {name: text for name, text in found.items() if text}
+def import_sidecar(settings):
+    """The sidecar new photos get on import, or "" if the options add nothing."""
+    text = blank = NEW_SIDECAR.format(0)
+    for field in ("creator", "copyright"):
+        text = with_list(text, field, [settings[field].strip()] if settings[field].strip() else [])
+    text = with_tags(text, split_tags(settings["tags"]))
+    return text if text != blank else ""
 
 
 class Photo:
-    __slots__ = ("path", "rating", "tags")
+    __slots__ = ("path", "rating", "tags", "creator", "copyright")
 
     def __init__(self, path):
         text = read_sidecar(path)
-        self.path, self.rating, self.tags = path, rating_in(text), tags_in(text)
+        self.path, self.rating, self.tags = path, rating_in(text), list_in(text, "tags")
+        self.creator, self.copyright = (", ".join(list_in(text, f)) for f in ("creator", "copyright"))
 
 
 def scan(folder):
@@ -453,7 +451,7 @@ class ImportPlan:
             space = space.parent
         if self.bytes + 500_000_000 > shutil.disk_usage(space).free:
             raise OSError("Not enough free space for these photos")
-        credit = credit_xml(self.settings)
+        extra = import_sidecar(self.settings)
         done = 0
         for src, dst, key in self.new:
             if self.cancel.is_set():
@@ -462,8 +460,8 @@ class ImportPlan:
             if not sidecar(dst).exists():
                 if sidecar(src).exists():
                     shutil.copy2(sidecar(src), sidecar(dst))
-                elif credit:
-                    write_atomic(sidecar(dst), NEW_SIDECAR.format(0, credit).encode("utf-8"))
+                elif extra:
+                    write_atomic(sidecar(dst), extra.encode("utf-8"))
             remember_imports([key])
             done += 1
             progress(done)
@@ -687,8 +685,13 @@ CELLS = [110, 150, 200, 270, 360, 480]
 HELP = [
     ("Rate", [("1 – 5", "stars"), ("X", "reject"), ("0", "clear rating"),
               ("U", "undo"), ("A", "auto-advance on / off")]),
-    ("Tag", [("T", "add or remove tags"), ("Shift + T", "add the last tags again")]),
-    ("Move", [("Arrow keys", "previous / next"), ("Page Up / Down", "jump a page"),
+    ("Tag", [("T", "add or remove tags"), ("Shift + T", "add the last tags again"),
+             ("D", "creator and copyright")]),
+    ("Select several", [("Shift + arrows", "a range"), ("S", "add or remove this photo"),
+                        ("Ctrl + arrows", "move without losing it"), ("Ctrl + A", "everything shown"),
+                        ("Esc", "select nothing")]),
+    ("Move", [("Arrow keys", "previous / next"),
+              ("Page Up / Down", "jump a page"),
               ("Home / End", "first / last")]),
     ("View", [("Enter", "single photo / back"), ("G", "grid"), ("+ / -", "grid size"),
               ("F", "filmstrip"), ("C", "compare 2"), ("V", "compare 4"),
@@ -1066,12 +1069,16 @@ class Import(Dialog):
         threading.Thread(target=work).start()  # not a daemon: finish the current file on quit
 
 
+def count(n):
+    return "1 photo" if n == 1 else f"{n} photos"
+
+
 class Tagger(Gtk.Popover):
     """Add tags by typing, or switch the folder's tags on and off with the mouse."""
 
     def __init__(self, app, button):
         super().__init__(relative_to=button)
-        self.app, self.photo = app, None
+        self.app, self.photos = app, []
         self.get_style_context().add_class("dialog")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
         self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=30)
@@ -1081,7 +1088,7 @@ class Tagger(Gtk.Popover):
         completion = Gtk.EntryCompletion(model=self.known, inline_completion=True, popup_completion=False)
         completion.set_text_column(0)
         self.entry.set_completion(completion)
-        self.entry.connect("activate", lambda _: self.add_typed([self.photo]))
+        self.entry.connect("activate", lambda _: self.add_typed(self.photos))
         self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
                                     max_content_height=260)
@@ -1095,12 +1102,14 @@ class Tagger(Gtk.Popover):
         self.connect("closed", lambda _: app.refresh())
 
     def open(self):
-        self.photo = self.app.current()
-        if not self.photo:
+        self.photos = self.app.targets()
+        if not self.photos:
             return self.app.say("No photo to tag")
-        self.title.set_text(f"Tags for {self.photo.path.name}")
+        n, shown = len(self.photos), len(self.app.shown)
+        self.title.set_text(f"Tags for {n} photos" if n > 1 else f"Tags for {self.photos[0].path.name}")
         self.entry.set_text("")
-        self.everyone.set_label(f"Add to all {len(self.app.shown)} photos shown")
+        self.everyone.set_label(f"Add to all {shown} photos shown")
+        self.everyone.set_visible(n == 1 and shown > 1)
         for child in self.list.get_children():
             self.list.remove(child)
         here = Counter(tag for photo in self.app.photos for tag in photo.tags)
@@ -1108,7 +1117,8 @@ class Tagger(Gtk.Popover):
         for tag in dict.fromkeys([*here, *self.app.settings["recent_tags"]]):
             self.known.append([tag])
         for tag in sorted(here, key=str.casefold):
-            check = Gtk.CheckButton(label=tag, active=tag in self.photo.tags)
+            having = sum(tag in photo.tags for photo in self.photos)
+            check = Gtk.CheckButton(label=tag, active=having == n, inconsistent=0 < having < n)
             check.connect("toggled", self.on_check, tag)
             self.list.pack_start(check, False, False, 1)
         self.list.show_all()
@@ -1116,17 +1126,56 @@ class Tagger(Gtk.Popover):
         self.entry.grab_focus()
 
     def on_check(self, check, tag):
-        tags = [t for t in self.photo.tags if t != tag] + [tag] * check.get_active()
-        self.app.change([(self.photo, "tags", tags)])
+        check.set_inconsistent(False)
+        if check.get_active():
+            self.app.add_tags(self.photos, [tag])
+        else:
+            self.app.change([(photo, "tags", [t for t in photo.tags if t != tag])
+                             for photo in self.photos if tag in photo.tags])
         self.app.refresh()
 
     def add_typed(self, photos):
         tags = split_tags(self.entry.get_text())
         if tags:
             self.app.add_tags(photos, tags)
+        if tags or photos is self.photos:
             self.popdown()
-        elif len(photos) == 1:
-            self.popdown()
+
+
+class Credit(Dialog):
+    """Edit the creator and copyright of the selected photos."""
+
+    def __init__(self, app):
+        self.photos = app.targets()
+        n = len(self.photos)
+        super().__init__(app, "Creator and copyright")
+        self.note().set_text(f"For {n} selected photos" if n > 1 else f"For {self.photos[0].path.name}")
+        self.fields = {}
+        for field, title in (("creator", "Creator"), ("copyright", "Copyright")):
+            values = {getattr(photo, field) for photo in self.photos}
+            same = values.pop() if len(values) == 1 else None
+            entry = Gtk.Entry(text=same or "", width_chars=36,
+                              placeholder_text="Different values" if same is None else "")
+            entry.connect("activate", lambda _: self.save())
+            self.fields[field] = entry, same
+            self.row(title, entry)
+        mixed = [field for field, (_, same) in self.fields.items() if same is None]
+        if mixed:
+            self.note().set_text(f"These photos have different values for {' and '.join(mixed)}. "
+                                 "Leave that empty to keep them.")
+        self.buttons(("Cancel", self.close, False), ("Save", self.save, True))
+        self.show_all()
+
+    def save(self):
+        changes = []
+        for field, (entry, before) in self.fields.items():
+            value = entry.get_text().strip()
+            if value != (before or ""):  # an untouched field leaves differing values alone
+                changes += [(photo, field, value) for photo in self.photos if getattr(photo, field) != value]
+        self.close()
+        if changes and self.app.change(changes):
+            self.app.say(f"Saved for {count(len({id(photo) for photo, _, _ in changes}))}")
+        self.app.refresh()
 
 
 class Window(Gtk.Window):
@@ -1152,6 +1201,7 @@ class Window(Gtk.Window):
 
         self.loader = Loader(self.area.queue_draw, self.indexed)
         self.only, self.last_tags = dict.fromkeys(FILTERS), []
+        self.marked, self.anchor = set(), None  # the selection, and where a range starts
         self.view, self.back = "grid", "grid"
         self.cell = 2
         self.scroll, self.follow = 0, True
@@ -1180,39 +1230,16 @@ class Window(Gtk.Window):
             (self.bar.pack_end if end else self.bar.pack_start)(widget, False, False, 0)
             return widget
 
-        def labelled(icon, text):
-            row = Gtk.Box(spacing=6)
-            row.pack_start(Icon(icon), False, False, 0)
-            if text:
-                row.pack_start(Gtk.Label(label=text), False, False, 0)
-            return row
-
         def button(icon, text, tip, action, end=False):
             widget = add(Gtk.Button(), tip, end)
-            widget.add(labelled(icon, text))
+            widget.add(self.labelled(icon, text))
             widget.connect("clicked", lambda _: self.act(action))
             return widget
 
         def menu(tip, entries):
-            popup = Gtk.Menu()
-            popup.get_style_context().add_class("barmenu")
-            for entry in entries:
-                item = Gtk.SeparatorMenuItem()
-                if entry:
-                    icon, text, key, action = entry
-                    item = Gtk.MenuItem()
-                    row = Gtk.Box(spacing=30)
-                    row.pack_start(labelled(icon, text), False, False, 0)
-                    hint = Gtk.Label(label=key)
-                    hint.set_sensitive(False)
-                    row.pack_end(hint, False, False, 0)
-                    item.add(row)
-                    item.connect("activate", lambda _, action=action: self.act(action))
-                popup.append(item)
-            popup.show_all()
             widget = add(Gtk.MenuButton(), tip)
-            widget.add(labelled("all", " "))
-            widget.set_popup(popup)
+            widget.add(self.labelled("all", " "))
+            widget.set_popup(self.make_menu(entries))
             return widget
 
         def press(key):
@@ -1246,6 +1273,47 @@ class Window(Gtk.Window):
         button("picks", "Copy picks", f"Copy {PICK}+ star photos to “{UPLOAD}” (P)", self.picks, end=True)
         button("undo", "Undo", "Undo the last rating (U)", self.undo_last, end=True)
         return self.bar
+
+    @staticmethod
+    def labelled(icon, text):
+        row = Gtk.Box(spacing=6)
+        row.pack_start(Icon(icon), False, False, 0)
+        if text:
+            row.pack_start(Gtk.Label(label=text), False, False, 0)
+        return row
+
+    def make_menu(self, entries):
+        """A menu of (icon, text, key, action) entries, with None for a line between them."""
+        popup = Gtk.Menu()
+        popup.get_style_context().add_class("barmenu")
+        for entry in entries:
+            item = Gtk.SeparatorMenuItem()
+            if entry:
+                icon, text, key, action = entry
+                item = Gtk.MenuItem()
+                row = Gtk.Box(spacing=30)
+                row.pack_start(self.labelled(icon, text), False, False, 0)
+                hint = Gtk.Label(label=key)
+                hint.set_sensitive(False)
+                row.pack_end(hint, False, False, 0)
+                item.add(row)
+                item.connect("activate", lambda _, action=action: self.act(action))
+            popup.append(item)
+        popup.show_all()
+        return popup
+
+    def photo_menu(self, event):
+        """The right-click menu, for the selection or the photo under the pointer."""
+        def rate(value):
+            return lambda: self.rate(value)
+        self.context = self.make_menu(
+            [("stars", f"{n} star{'s' * (n > 1)}", str(n), rate(n)) for n in range(5, 0, -1)]
+            + [("unrated", "Clear rating", "0", rate(0)), ("rejected", "Reject", "X", rate(REJECT)), None,
+               ("tag", "Tags…", "T", lambda: GLib.idle_add(self.tagger.open)),
+               ("details", "Creator and copyright…", "D", lambda: Credit(self)), None,
+               ("all", "Select everything shown", "Ctrl+A", self.select_all)])
+        self.context.attach_to_widget(self.area)
+        self.context.popup_at_pointer(event)
 
     @staticmethod
     def show_icon(value):
@@ -1331,6 +1399,7 @@ class Window(Gtk.Window):
             return self.say(f"Can't open folder: {e.strerror}")
         self.folder, self.photos = folder, photos
         self.shown, self.filter, self.cur, self.undo = photos[:], None, 0, []
+        self.marked, self.anchor = set(), None
         self.only = dict.fromkeys(FILTERS)
         self.scroll, self.follow, self.zoom = 0, True, False
         self.set_title(f"{folder.name} – snapstar")
@@ -1398,12 +1467,58 @@ class Window(Gtk.Window):
         here = self.current()
         self.filter = value
         self.shown = [p for p in self.photos if self.matches(p)]
+        self.marked.intersection_update(self.shown)
         self.cur = self.shown.index(here) if here in self.shown else 0
         self.follow = True
 
+    # ---- selection
+
+    def selecting(self):
+        """A selection only counts where it can be seen."""
+        return bool(self.marked) and self.view not in ("single", "film")
+
+    def targets(self):
+        """The photos that ratings, tags and credits apply to."""
+        if self.selecting():
+            return [photo for photo in self.shown if photo in self.marked]
+        return [self.current()] if self.shown else []
+
+    def select_all(self):
+        if self.view in ("single", "film"):
+            self.set_view("grid")
+        self.marked = set(self.shown)
+
+    def select_none(self):
+        self.marked, self.anchor = set(), None
+
+    def toggle(self):
+        """Add the current photo to the selection, or take it out."""
+        if self.shown:
+            self.marked ^= {self.current()}
+            self.anchor = self.current()
+
+    def select_range(self, step=0, to=None):
+        """Select from the anchor to the current photo, after moving it."""
+        if self.shown:
+            if self.anchor not in self.shown:
+                self.anchor = self.current()
+            if to is None:
+                self.move(step)
+            else:
+                self.cur = to
+            a, b = sorted((self.shown.index(self.anchor), self.cur))
+            self.marked = set(self.shown[a:b + 1])
+
+    # ---- changing photos
+
     def rate(self, value):
-        photo = self.current()
-        if photo and self.change([(photo, "rating", value)]) and self.advance and photo in self.shown:
+        photos = self.targets()
+        if not self.change([(photo, "rating", value) for photo in photos]):
+            return
+        if len(photos) > 1:
+            done = {REJECT: "rejected", 0: "cleared", 1: "rated 1 star"}.get(value, f"rated {value} stars")
+            self.say(f"{count(len(photos))} {done}")
+        elif self.advance and photos[0] in self.shown:
             self.move(1)
 
     def add_tags(self, photos, tags):
@@ -1418,8 +1533,7 @@ class Window(Gtk.Window):
         self.last_tags = tags
         self.remember()
         if self.change(changes):
-            many = "1 photo" if len(changes) == 1 else f"{len(changes)} photos"
-            self.say(f"Tagged {many}: {', '.join(tags)}")
+            self.say(f"Tagged {count(len(changes))}: {', '.join(tags)}")
         elif not changes:
             self.say("Already tagged: " + ", ".join(tags))
 
@@ -1428,19 +1542,20 @@ class Window(Gtk.Window):
         before = self.apply(changes)
         if before:
             self.undo.append(before)
-            for photo, _, _ in before:
-                if not self.matches(photo) and photo in self.shown:  # the next photo moves up
-                    self.cur -= self.shown.index(photo) < self.cur
-                    self.shown.remove(photo)
+            gone = {photo for photo, _, _ in before if not self.matches(photo)}
+            if gone:  # they leave the list, so the next photo moves up
+                self.cur -= sum(photo in gone for photo in self.shown[:self.cur])
+                self.shown = [photo for photo in self.shown if photo not in gone]
+                self.marked -= gone
             self.cur = max(0, min(self.cur, len(self.shown) - 1))
         return bool(before) and len(before) == len(changes)
 
     def apply(self, changes):
-        """Write (photo, "rating" or "tags", value) changes. Returns what would undo them."""
+        """Write (photo, field, value) changes. Returns what would undo them."""
         before = []
         for photo, field, value in changes:
             try:
-                (write_tags if field == "tags" else write_rating)(photo.path, value)
+                write_field(photo.path, field, value)
             except (OSError, ValueError, ET.ParseError) as e:
                 self.say(f"Not saved: {e}", 8)
                 break
@@ -1464,6 +1579,9 @@ class Window(Gtk.Window):
             else:
                 self.clear_filters()
             self.cur, self.follow = self.shown.index(photo), True
+            changed = len({id(photo) for photo, _, _ in undone})
+            if changed > 1:
+                self.say(f"Undone for {count(changed)}")
 
     def move(self, step):
         if self.shown:
@@ -1547,6 +1665,10 @@ class Window(Gtk.Window):
                 self.undo_last()
             elif plain == "i":
                 Import(self)
+            elif plain == "a":
+                self.select_all()
+            elif plain in ("Left", "Right", "Up", "Down"):
+                self.move({"Left": -1, "Right": 1, "Up": -self.columns(), "Down": self.columns()}[plain])
             elif plain == "comma":
                 Options(self, self)
             else:
@@ -1584,8 +1706,16 @@ class Window(Gtk.Window):
             self.set_filter(0)
         elif plain == "u":
             self.undo_last()
+        elif plain in steps and shift and self.view not in ("single", "film"):
+            self.select_range(steps[plain])
         elif plain in steps:
+            self.select_none()
             self.move(steps[plain])
+        elif plain == "s":
+            self.toggle()
+        elif plain == "d":
+            if self.targets():
+                Credit(self)
         elif plain in views:
             self.set_view(views[plain])
         elif plain in ("Return", "KP_Enter", "e"):
@@ -1604,8 +1734,8 @@ class Window(Gtk.Window):
             if not self.info:
                 self.say("Press I to bring the bars back")
         elif plain == "t" and shift:
-            if self.last_tags and self.current():
-                self.add_tags([self.current()], self.last_tags)
+            if self.last_tags:
+                self.add_tags(self.targets(), self.last_tags)
             else:
                 self.say("No tags to repeat yet: press T first")
         elif plain == "t":
@@ -1624,6 +1754,8 @@ class Window(Gtk.Window):
         elif plain == "Escape":
             if self.zoom:
                 self.zoom = False
+            elif self.selecting():
+                self.select_none()
             elif self.full:
                 self.full = False
                 self.unfullscreen()
@@ -1645,7 +1777,7 @@ class Window(Gtk.Window):
             star, hit = at(self.stars), at(self.hits)
             if star is not None:
                 if event.type == Gdk.EventType.BUTTON_PRESS:
-                    self.rate(0 if self.current() and self.current().rating == star else star)
+                    self.rate(0 if all(photo.rating == star for photo in self.targets()) else star)
             elif hit is not None and hit < len(self.shown):
                 if event.type == Gdk.EventType._2BUTTON_PRESS and hit == self.cur:
                     if self.view in ("single", "film"):
@@ -1653,9 +1785,23 @@ class Window(Gtk.Window):
                     else:
                         self.set_view("single")
                 elif event.type == Gdk.EventType.BUTTON_PRESS:
-                    self.cur = hit
+                    if event.state & Gdk.ModifierType.SHIFT_MASK:
+                        self.select_range(to=hit)
+                    elif event.state & Gdk.ModifierType.CONTROL_MASK:
+                        self.cur = hit
+                        self.toggle()
+                    else:
+                        self.select_none()
+                        self.cur = hit
                     self.follow = self.view != "grid"
             self.drag = (event.x, event.y, *self.center)
+        elif event.button == 3 and event.type == Gdk.EventType.BUTTON_PRESS:
+            hit = at(self.hits)
+            if hit is not None and hit < len(self.shown):
+                if self.shown[hit] not in self.marked:
+                    self.select_none()
+                self.cur, self.follow = hit, self.view != "grid"
+                self.photo_menu(event)
         self.refresh()
         return True
 
@@ -1740,7 +1886,8 @@ class Window(Gtk.Window):
                     "File size": f"{info['bytes'] / 1e6:.1f} MB  {info['type']}",
                     "Color": "" if info["bw"] is None else self.filter_name("bw", info["bw"]),
                     "Location": "Saved in this photo" if info["gps"] else "",
-                    "Tags": ", ".join(photo.tags), **read_credit(photo.path)}
+                    "Tags": ", ".join(photo.tags),
+                    "Creator": photo.creator, "Copyright": photo.copyright}
             y = 22
             for name, value in rows.items():
                 if value:
@@ -1800,6 +1947,10 @@ class Window(Gtk.Window):
     def paint_cell(self, cr, i, x, y, w, h, wants):
         photo = self.shown[i]
         self.hits.append((x, y, w, h, i))
+        if photo in self.marked and self.selecting():
+            cr.set_source_rgb(0.23, 0.22, 0.19)
+            cr.rectangle(x, y, w, h)
+            cr.fill()
         if i == self.cur:
             cr.set_source_rgb(0.55, 0.55, 0.55)
             cr.set_line_width(1)
@@ -1890,6 +2041,8 @@ class Window(Gtk.Window):
         cr.rectangle(0, height - BAR, width / 2 - 90, BAR)
         cr.clip()
         name = photo.path.name + "".join(f"   #{tag}" for tag in photo.tags) if photo else ""
+        if self.selecting():
+            name = f"{count(len(self.marked))} selected"
         self.text(cr, self.message or name, 10, y, TEXT, 12)
         cr.restore()
         if photo:
@@ -1925,16 +2078,19 @@ class Window(Gtk.Window):
         cr.set_source_rgba(0.04, 0.04, 0.04, 0.93)
         cr.rectangle(0, 0, width, height)
         cr.fill()
-        lines = sum(len(keys) + 2 for _, keys in HELP)
-        step = min(22, (height - 20) / lines)
-        x, y = width / 2, (height - lines * step) / 2 + step
-        for title, keys in HELP:
-            self.text(cr, title, x + 12, y, STAR, step * 0.6)
-            for key, what in keys:
-                y += step
-                self.text(cr, key, x - 12, y, TEXT, step * 0.6, 1)
-                self.text(cr, what, x + 12, y, DIM, step * 0.6)
-            y += step * 2
+        half = next(i for i, (title, _) in enumerate(HELP) if title == "View")
+        columns = HELP[:half], HELP[half:]
+        lines = max(sum(len(keys) + 2 for _, keys in column) for column in columns)
+        step = min(24, (height - 20) / lines)
+        for column, x in zip(columns, (width * 0.27, width * 0.70)):
+            y = (height - lines * step) / 2 + step
+            for title, keys in column:
+                self.text(cr, title, x + 12, y, STAR, step * 0.58)
+                for key, what in keys:
+                    y += step
+                    self.text(cr, key, x - 12, y, TEXT, step * 0.58, 1)
+                    self.text(cr, what, x + 12, y, DIM, step * 0.58)
+                y += step * 2
 
     @staticmethod
     def text(cr, text, x, y, color, size, align=0):

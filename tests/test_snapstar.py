@@ -98,20 +98,31 @@ class Tags(TempDir):
 
     def test_round_trip_keeps_rating(self):
         photo = self.photo()
-        snapstar.write_tags(photo, [])
+        snapstar.write_field(photo, "tags", [])
         self.assertFalse(snapstar.sidecar(photo).exists())
         for tags in (["a & <b>", "café"], ["x"], []):
             snapstar.write_rating(photo, 4)
-            snapstar.write_tags(photo, tags)
+            snapstar.write_field(photo, "tags", tags)
             now = snapstar.Photo(photo)
             self.assertEqual((now.tags, now.rating), (tags, 4))
+
+    def test_credit(self):
+        photo = self.photo()
+        snapstar.sidecar(photo).write_text(DARKTABLE)
+        for creator, rights in (("Ann & Bo", "© 2026"), ("", "CC0"), ("", "")):
+            snapstar.write_field(photo, "creator", creator)
+            snapstar.write_field(photo, "copyright", rights)
+            now = snapstar.Photo(photo)
+            self.assertEqual((now.creator, now.copyright, now.rating), (creator, rights, 1))
+        self.assertEqual(ET.canonicalize(snapstar.sidecar(photo).read_text(), strip_text=True),
+                         ET.canonicalize(DARKTABLE, strip_text=True))
 
     def test_first_release_sidecar(self):
         photo = self.photo()
         snapstar.sidecar(photo).write_text(
             '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
             '<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3"/></rdf:RDF></x:xmpmeta>')
-        snapstar.write_tags(photo, ["a"])
+        snapstar.write_field(photo, "tags", ["a"])
         now = snapstar.Photo(photo)
         self.assertEqual((now.tags, now.rating), (["a"], 3))
 
@@ -121,8 +132,8 @@ class Tags(TempDir):
 """
         text = DARKTABLE.replace("   <darktable:history>", both + "   <darktable:history>")
         new = snapstar.with_tags(text, ["cat", "fish"])
-        self.assertEqual(snapstar.tags_in(new), ["cat", "fish"])
-        self.assertEqual(snapstar.tags_in(new, "lr:hierarchicalSubject"), ["pets|cat", "fish"])
+        self.assertEqual(snapstar.list_in(new, "tags"), ["cat", "fish"])
+        self.assertEqual(snapstar.list_in(new, "paths"), ["pets|cat", "fish"])
         self.assertEqual(ET.canonicalize(snapstar.with_tags(new, []), strip_text=True),
                          ET.canonicalize(DARKTABLE, strip_text=True))
 
@@ -257,11 +268,9 @@ class Importing(TempDir):
         self.assertEqual(self.tree(), [name, name + ".xmp"])
         new = self.lib / name
         self.assertEqual(new.read_bytes(), photo.read_bytes())
-        expected = {"Creator": "A & B", "Copyright": "CC0"}
-        self.assertEqual(snapstar.Photo(new).tags, ["one", "two"])
-        self.assertEqual(snapstar.read_credit(new), expected)
         snapstar.write_rating(new, 4)
-        self.assertEqual((snapstar.read_rating(new), snapstar.read_credit(new)), (4, expected))
+        now = snapstar.Photo(new)
+        self.assertEqual((now.creator, now.copyright, now.tags, now.rating), ("A & B", "CC0", ["one", "two"], 4))
 
     def test_existing_sidecar_comes_along(self):
         photo = self.shoot("1/A.JPG", "2026:12:01 10:00:00")

@@ -14,7 +14,7 @@ copy the best ones into a folder to upload.
 - One Python file, using GTK 3 and Pillow
 - Imports from a card or folder, checks every copy and skips what it already has
 - Grid, single photo, filmstrip, compare 2 and compare 4
-- Tags, for one photo or everything shown
+- Select several photos and rate, reject or tag them in one step
 - Filters by rating, tag, camera, lens, black & white or file type
 - Never modifies, moves or deletes a photo
 - Ratings are kept in `.xmp` files next to the photos, which darktable can read
@@ -56,6 +56,11 @@ clickable. Double-click a photo to enlarge it, and again to zoom.
 | `A` | Auto-advance on / off |
 | `T` | Add or remove tags |
 | `Shift` + `T` | Add the last tags again |
+| `D` | Edit creator and copyright |
+| `S`, or `Ctrl` + click | Add a photo to the selection, or take it out |
+| `Shift` + arrows, or `Shift` + click | Select a range |
+| `Ctrl` + arrows | Move without losing the selection |
+| `Ctrl` + `A` / `Esc` | Select everything shown / nothing |
 | Arrows, `Page Up`, `Page Down`, `Home`, `End` | Move |
 | `Enter` | Single photo / back |
 | `G` | Grid (`+` and `-` change the size) |
@@ -94,13 +99,18 @@ photos that are already anywhere in your library, even under another name, by
 comparing their contents. If two different photos share a name, both are kept. Raw files and videos are imported but not
 shown in the grid.
 
+## Several photos at once
+
+Select photos in the grid or a compare view, then rate, reject, tag or credit
+them as you would a single one. Right-click works too. Undo takes back the whole
+step. In the single photo and filmstrip views, changes only ever apply to the
+photo you are looking at.
+
 ## Tags
 
 Press `T`, type one or more tags with commas between them, then `Enter`. Tags
-already used in the folder can be ticked with the mouse. To tag many photos at
-once, use the filters to show just those, then "Add to all photos shown". One
-undo takes back the whole step. The Filter menu can show one tag, or photos with
-no tags.
+already used in the folder can be ticked with the mouse. The Filter menu can show
+one tag, or photos with no tags.
 
 ## Ratings, tags and darktable
 
