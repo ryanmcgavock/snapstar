@@ -6,6 +6,7 @@ Photos themselves are never modified, moved or deleted.
 
 AI-generated software, released into the public domain (see LICENSE).
 """
+import base64
 import hashlib
 import io
 import json
@@ -26,7 +27,7 @@ from xml.sax.saxutils import escape, unescape
 
 import cairo
 import gi
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from PIL.ExifTags import IFD
 
 gi.require_version("Gtk", "3.0")
@@ -35,7 +36,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 warnings.simplefilter("ignore", Image.DecompressionBombWarning)
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
 REJECT = -1
 PICK = 3  # this many stars or more counts as a pick
@@ -554,6 +555,8 @@ PRESETS = {"google": ("Google Photos (16 MP)", 16_000_000, 0, 0, 90),
            "instagram": ("Instagram (1080 px wide)", 0, 0, 1080, 90),
            "original": ("Original files, unchanged", 0, 0, 0, 0),
            "custom": ("Custom…", 0, 0, 0, 0)}
+PLACES = {"google": "for Google Photos", "web": "for the web", "message": "for email",
+          "instagram": "for Instagram", "original": "originals"}  # the folders the copies go in
 DETAILS = {"all": "Keep camera details and location", "no-location": "Keep camera details, remove location",
            "none": "Remove everything"}
 
@@ -568,12 +571,12 @@ class Exporter:
     def __init__(self, settings):
         self.preset, self.details = settings["export"], settings["export_details"]
         _, self.pixels, self.edge, self.width, self.quality = PRESETS[self.preset]
-        name = self.preset
-        if name == "custom":
+        if self.preset == "custom":
             self.edge, self.quality = settings["export_edge"], settings["export_quality"]
-            name = f"{self.edge}px-q{self.quality}"
         # Every kind of export has its own folder, so none is mistaken for another.
-        self.folder = name if self.preset == "original" or self.details == "all" else f"{name}-{self.details}"
+        self.folder = PLACES.get(self.preset) or f"{self.edge} px, quality {self.quality}"
+        if self.preset != "original" and self.details != "all":
+            self.folder += " (no location)" if self.details == "no-location" else " (no details)"
 
     def name(self, path):
         if self.preset == "original" or path.suffix.lower() in (".jpg", ".jpeg"):
@@ -1488,7 +1491,7 @@ class Tagger(Gtk.Popover):
     def __init__(self, app, button):
         super().__init__(relative_to=button)
         self.app, self.photos = app, []
-        self.set_transitions_enabled(False)  # keys pressed during a fade would be lost
+        self.set_property("transitions-enabled", False)  # keys pressed during a fade would be lost
         self.get_style_context().add_class("dialog")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
         self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=30)
@@ -1621,6 +1624,7 @@ class Window(Gtk.Window):
         self.size = (1280, 800)
         self.hits, self.stars = [], []
         self.drag, self.wheel = None, 0
+        self.monitor, self.touched, self.rereading = None, set(), 0
         self.cropping = self.grab = None  # the crop being drawn, and what the mouse is dragging
         self.crop_area, self.shape, self.before_crop = (0, 0, 1, 1), 0, "grid"
         self.open(folder or default_folder(self.settings))
@@ -1826,11 +1830,49 @@ class Window(Gtk.Window):
         self.scroll, self.follow, self.zoom = 0, True, False
         self.set_title(f"{folder.name} – snapstar")
         self.loader.open([p.path for p in photos])
+        self.watch()
         self.fill_filter_menu()
         if str(folder) != self.settings["last"]:
             self.settings["last"] = str(folder)
             self.remember()
         self.refresh()
+
+    def watch(self):
+        """Notice ratings, tags and edits that another program, such as an AI agent, saves here."""
+        if self.monitor:
+            self.monitor.cancel()
+        try:
+            self.monitor = Gio.File.new_for_path(str(self.folder)).monitor_directory(
+                Gio.FileMonitorFlags.WATCH_MOVES, None)
+        except GLib.Error:
+            self.monitor = None  # some network drives can't be watched
+        else:
+            self.monitor.connect("changed", self.on_file)
+
+    def on_file(self, _monitor, *files_and_event):
+        names = {file.get_basename() for file in files_and_event[:2] if file}
+        self.touched |= {name[:-4] for name in names if name.endswith(".xmp")}
+        if self.touched and not self.rereading:
+            self.rereading = GLib.timeout_add(300, self.reread)
+
+    def reread(self):
+        if self.cropping:
+            return True  # try again once the crop is finished
+        touched, self.touched, self.rereading = self.touched, set(), 0
+        fresh = [(photo, Photo(photo.path)) for photo in self.photos if photo.path.name in touched]
+        changes = [(photo, field, getattr(new, field)) for photo, new in fresh for field in Photo.__slots__
+                   if getattr(photo, field) != getattr(new, field)]
+        for photo, field, value in changes:
+            setattr(photo, field, value)
+        if changes:
+            if self.filter is not None or any(value is not None for value in self.only.values()):
+                here, cur = self.current(), self.cur
+                self.set_filter(self.filter)
+                if here not in self.shown:
+                    self.cur = max(0, min(cur, len(self.shown) - 1))
+            self.fill_filter_menu()
+            self.refresh()
+        return False
 
     def current(self):
         return self.shown[self.cur] if self.shown else None
@@ -2716,15 +2758,522 @@ class Window(Gtk.Window):
         cr.show_text(text)
 
 
+# ---------------------------------------------------------------- AI agents
+
+class Refused(Exception):
+    """A request that can't be done, with a reason the agent can act on."""
+
+
+def text_field(about, **more):
+    return {"type": "string", "description": about} | more
+
+
+def list_field(about):
+    return {"type": "array", "items": {"type": "string"}, "description": about}
+
+
+WHICH = {
+    "photos": list_field("Photo paths as given by find_photos. Leave out to use a folder and filters instead"),
+    "folder": text_field('A folder in the library, such as "2026-12", or "." for the library itself'),
+    "recursive": {"type": "boolean", "description": "Include the folders inside it"},
+    "rating": {"type": "integer", "enum": [-1, 0, 1, 2, 3, 4, 5],
+               "description": "Exactly this rating: 1-5 stars, 0 not rated, -1 rejected"},
+    "min_rating": {"type": "integer", "minimum": 1, "maximum": 5, "description": "This many stars or more"},
+    "tag": text_field("Has this tag"),
+    "untagged": {"type": "boolean", "description": "Has no tags"},
+    "camera": text_field("Camera name contains this"),
+    "taken_from": text_field("Taken on or after this date, YYYY-MM-DD"),
+    "taken_to": text_field("Taken on or before this date, YYYY-MM-DD"),
+}
+FRACTION = {"type": "number", "minimum": 0, "maximum": 1}
+TOOLS = {
+    "overview": ("The library's folders, how many photos each has, plugged-in camera cards and export presets. "
+                 "Start here.", {}, []),
+    "find_photos": ("List photos with their rating, tags, date and camera. Without a folder it looks in the newest "
+                    "one. Does not look at the pictures themselves.", WHICH | {
+                        "details": {"type": "boolean", "description": "Add lens, exposure, size and edits"},
+                        "limit": {"type": "integer", "minimum": 0, "maximum": 500,
+                                  "description": "Most to list, 100 by default. 0 only counts them"},
+                        "skip": {"type": "integer", "minimum": 0, "description": "Leave out this many first"}}, []),
+    "look_at_photos": ("See the pictures. This sends them to the AI model, and costs far more tokens than "
+                       "find_photos. Small labelled previews by default, up to 20 at a time.", {
+                           "photos": WHICH["photos"],
+                           "close_up": {"type": "boolean",
+                                        "description": "Larger single pictures, to judge focus. Up to 4 at a time"}},
+                       ["photos"]),
+    "change_photos": ("Rate, tag, credit, turn or crop many photos in one step. Saved beside the photos, which are "
+                      "never changed themselves. undo_change takes back the whole step.", WHICH | {
+                          "set_rating": WHICH["rating"] | {"description": "1-5 stars, 0 to clear, -1 to reject"},
+                          "add_tags": list_field("Tags to add"), "remove_tags": list_field("Tags to remove"),
+                          "creator": text_field("Who took them. Empty to clear"),
+                          "copyright": text_field("Copyright notice. Empty to clear"),
+                          "turn": text_field("Turn from how it looks now",
+                                             enum=["right", "left", "upside_down", "mirror", "flip"]),
+                          "crop": {"type": "object", "description": "The part to keep, as fractions of the whole "
+                                   "photo as it looks once turned. 0, 0 is the top left",
+                                   "properties": dict.fromkeys(("left", "top", "right", "bottom"), FRACTION),
+                                   "required": ["left", "top", "right", "bottom"], "additionalProperties": False},
+                          "original": {"type": "boolean", "description": "Remove all turns and crops"},
+                          "preview": {"type": "boolean", "description": "Only say what would change"}}, []),
+    "undo_change": ("Take back the last change_photos step made since this server started.", {}, []),
+    "import_photos": ("Copy new photos from a camera card or folder into the library, checking every copy and "
+                      "skipping what is already there. Only previews unless preview is false.", {
+                          "source": text_field("A card from overview, or the full path of a folder. "
+                                               "Can be left out if one card is plugged in"),
+                          "tags": list_field("Tags for the new photos"),
+                          "preview": {"type": "boolean", "description": "true by default. false does the import"}}, []),
+    "export_photos": ("Make resized JPEG copies for sharing, in an export folder beside the photos. This is how to "
+                      "resize. Turns and crops are applied, except with the original preset.", WHICH | {
+                          "preset": text_field("google: 16 MP. web: 2048 px. message: 1600 px. instagram: 1080 px "
+                                               "wide. original: exact copies. custom: your longest_side and quality",
+                                               enum=list(PRESETS)),
+                          "longest_side": {"type": "integer", "minimum": 200, "maximum": 12000,
+                                           "description": "Pixels, for the custom preset"},
+                          "quality": {"type": "integer", "minimum": 30, "maximum": 100,
+                                      "description": "JPEG quality, for the custom preset"},
+                          "details": text_field("Camera details to leave in the copies. no-location by default. "
+                                                "The original preset always keeps everything", enum=list(DETAILS)),
+                          "preview": {"type": "boolean", "description": "Only say what would be exported"}},
+                      ["preset"]),
+    "check_job": ("Wait for an import or export that is still running, and get its result.", {
+        "stop": {"type": "boolean", "description": "Stop it after the current photo"}}, []),
+}
+READS = ("overview", "find_photos", "look_at_photos", "check_job")
+GUIDE = """snapstar manages a photo library. Photos are named by their path inside the library.
+Originals are never changed or deleted: ratings, tags, turns and crops are saved beside them.
+To act on many photos, give a folder and filters instead of listing every path.
+Preview large changes, and ask the person before rejecting photos or importing.
+Imports and exports can take minutes: when told one is still running, call check_job."""
+PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+
+def check(value, schema, name):
+    """Refuse arguments that don't fit a tool's schema, so that a typo never does something else."""
+    kinds = {"string": str, "boolean": bool, "integer": int, "number": (int, float), "array": list, "object": dict}
+    kind = schema["type"]
+    if not isinstance(value, kinds[kind]) or isinstance(value, bool) != (kind == "boolean"):
+        raise Refused(f"{name} must be of type {kind}")
+    if "enum" in schema and value not in schema["enum"]:
+        raise Refused(f"{name} must be one of: {', '.join(map(str, schema['enum']))}")
+    if kind in ("integer", "number") and not (
+            schema.get("minimum", value) <= value <= schema.get("maximum", value)):
+        raise Refused(f"{name} must be from {schema.get('minimum')} to {schema.get('maximum', 'any number')}")
+    if kind == "array":
+        for item in value:
+            check(item, schema["items"], f"Each of {name}")
+    if kind == "object":
+        for key, item in value.items():
+            if key not in schema["properties"]:
+                raise Refused(f"{name} has no {key}. It takes: {', '.join(schema['properties']) or 'nothing'}")
+            check(item, schema["properties"][key], key)
+        for key in schema["required"]:
+            if key not in value:
+                raise Refused(f"{name} needs {key}")
+
+
+def tool_schema(name):
+    _, properties, required = TOOLS[name]
+    return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+
+
+class Agent:
+    """A Model Context Protocol server: lets AI apps use snapstar, over standard input and output."""
+
+    patience = 40  # seconds to wait before answering "still running": many apps give up after 60
+
+    def __init__(self):
+        self.undo = []
+        self.job = None
+
+    # ---- the protocol: one JSON-RPC message per line
+
+    def serve(self):
+        out = os.fdopen(os.dup(1), "wb")
+        os.dup2(2, 1)  # nothing but answers may reach the real standard output
+        for line in sys.stdin.buffer:
+            if line.strip():
+                answer = self.receive(line)
+                if answer:
+                    out.write(json.dumps(answer, ensure_ascii=False).encode("utf-8") + b"\n")
+                    out.flush()
+        if self.job:  # the app has gone: finish the current photo, then stop
+            self.job["cancel"].set()
+            self.job["thread"].join()
+
+    def receive(self, line):
+        try:
+            message = json.loads(line)
+        except ValueError:
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Not JSON"}}
+        if not isinstance(message, dict) or not isinstance(message.get("method"), str):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Not a request"}}
+        if "id" not in message:
+            return None  # notifications need no answer
+        answer = {"jsonrpc": "2.0", "id": message["id"]}
+        params = message.get("params")
+        params = params if isinstance(params, dict) else {}
+        method = message["method"]
+        if method == "initialize":
+            asked = params.get("protocolVersion")
+            return answer | {"result": {
+                "protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
+                "capabilities": {"tools": {}}, "instructions": GUIDE,
+                "serverInfo": {"name": "snapstar", "version": VERSION}}}
+        if method == "ping":
+            return answer | {"result": {}}
+        if method == "tools/list":
+            return answer | {"result": {"tools": [
+                {"name": name, "description": TOOLS[name][0], "inputSchema": tool_schema(name),
+                 "annotations": {"readOnlyHint": name in READS, "destructiveHint": False, "openWorldHint": False}}
+                for name in TOOLS]}}
+        if method != "tools/call":
+            return answer | {"error": {"code": -32601, "message": f"No method {method}"}}
+        if params.get("name") not in TOOLS:
+            return answer | {"error": {"code": -32602, "message": f"No tool {params.get('name')}"}}
+        return answer | {"result": self.call(params["name"], params.get("arguments") or {})}
+
+    def call(self, name, args):
+        try:
+            check(args, tool_schema(name), name)
+            content, failed = getattr(self, name)(**args), False
+        except Refused as e:
+            content, failed = str(e), True
+        except Exception as e:  # the agent should hear of any failure, and the server go on
+            content, failed = f"Failed: {type(e).__name__}: {e}", True
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        return {"content": content, "isError": failed}
+
+    # ---- choosing photos
+
+    def root(self):
+        return library(load_settings())
+
+    def name(self, path):
+        return str(path.relative_to(self.root()))
+
+    def inside(self, name):
+        """A path in the library. Anything outside it is refused."""
+        root = self.root()
+        path = Path(os.path.normpath(root / name))
+        if not path.is_relative_to(root) or not path.parent.resolve().is_relative_to(root.resolve()):
+            raise Refused(f"{name} is outside the photo library, {root}")
+        return path
+
+    def folder(self, name):
+        path = self.inside(name) if name not in ("", ".") else self.root()
+        if not path.is_dir() or not path.resolve().is_relative_to(self.root().resolve()):
+            raise Refused(f"There is no folder {name} in the library. overview lists them")
+        return path
+
+    @staticmethod
+    def folders(top):
+        """top and the folders inside it, leaving out exported copies and hidden folders."""
+        for folder, inside, _ in os.walk(top):
+            inside[:] = sorted(d for d in inside if d != EXPORT and not d.startswith("."))
+            yield Path(folder)
+
+    def pick(self, photos=None, folder=None, recursive=False, **filters):
+        """(Photo, details) for the listed photos, or for those in a folder that fit the filters."""
+        if photos is not None:
+            if folder is not None or filters or recursive:
+                raise Refused("Give either photos, or a folder with filters, not both")
+            found = []
+            for name in dict.fromkeys(photos):
+                path = self.inside(name)
+                if path.suffix.lower() not in EXTS or not path.is_file():
+                    raise Refused(f"There is no photo {name}")
+                found.append(Photo(path))
+        elif folder is None:
+            raise Refused("Say which photos: list them, or give a folder")
+        else:
+            top = self.folder(folder)
+            found = [photo for place in (self.folders(top) if recursive else [top]) for photo in scan(place)]
+        for key in ("taken_from", "taken_to"):
+            if key in filters and not re.fullmatch(r"\d{4}-\d\d-\d\d", filters[key]):
+                raise Refused(f"{key} must look like 2026-12-31")
+        tag = filters.get("tag", "").casefold()
+        result = []
+        for photo in found:
+            if (photo.rating != filters.get("rating", photo.rating) or photo.rating < filters.get("min_rating", REJECT)
+                    or tag and tag not in map(str.casefold, photo.tags)
+                    or "untagged" in filters and filters["untagged"] == bool(photo.tags)):
+                continue
+            try:
+                with Image.open(photo.path) as im:
+                    info = describe(photo.path, im)
+            except Exception:  # Pillow raises many types on damaged files
+                info = {"taken": "", "camera": ""}
+            day = info["taken"][:10]
+            if (filters.get("camera", "").casefold() not in info["camera"].casefold()
+                    or "taken_from" in filters and day < filters["taken_from"]
+                    or "taken_to" in filters and not "" < day <= filters["taken_to"]):
+                continue
+            result.append((photo, info))
+        return result
+
+    # ---- tools: each returns text, or a list of MCP content
+
+    def overview(self):
+        settings, root = load_settings(), self.root()
+        lines = [f"Library: {root}", "", "Folders (photos, picks with 3 or more stars, not rated):"]
+        for folder in self.folders(root) if root.is_dir() else []:
+            ratings = [photo.rating for photo in scan(folder)]
+            if ratings:
+                lines.append(f"  {self.name(folder)}: {len(ratings)}, {sum(r >= PICK for r in ratings)}, "
+                             f"{ratings.count(0)}")
+        found = [str(card) for card in self.cards()]
+        waiting = [f"{volume.get_name()} ({device}, will be mounted when used)" for device, volume in unmounted().items()]
+        lines += ["", "Camera cards: " + (", ".join(found + waiting) or "none"),
+                  f"New photos go in folders named {settings['folders']}"]
+        return "\n".join(lines)
+
+    def find_photos(self, details=False, limit=100, skip=0, **which):
+        if "photos" not in which and "folder" not in which:
+            newest = default_folder(load_settings())
+            which["folder"] = self.name(newest) if newest.is_relative_to(self.root()) else "."
+        found = self.pick(**which)
+        where = f" in {which['folder']}" if "folder" in which else ""
+        ratings = Counter(photo.rating for photo, _ in found)
+        names = {REJECT: "rejected", 0: "not rated"}
+        lines = [f"{count(len(found))}{where}" + (": " if found else "") + ", ".join(
+            f"{ratings[r]} {names.get(r, f'with {r} stars')}" for r in (5, 4, 3, 2, 1, 0, REJECT) if ratings[r])]
+        for photo, info in found[skip:skip + limit]:
+            row = {"photo": self.name(photo.path), "rating": photo.rating, "tags": photo.tags,
+                   "taken": info["taken"], "camera": info["camera"]}
+            if details:
+                row |= {key: info.get(key) for key in ("lens", "shutter", "aperture", "iso", "focal", "type", "bytes")}
+                if "size" in info:
+                    row["size"] = "{} x {}".format(*info["size"])
+                    if photo.edited():
+                        row["size_after_edits"] = "{:.0f} x {:.0f}".format(*photo.outline(*info["size"]))
+                row |= {"creator": photo.creator, "copyright": photo.copyright}
+            lines.append(json.dumps({k: v for k, v in row.items() if v or k == "rating"}, ensure_ascii=False))
+        left = len(found) - skip - limit
+        if left > 0 and limit:
+            lines.append(f"{left} more: use skip={skip + limit}")
+        return "\n".join(lines)
+
+    def look_at_photos(self, photos, close_up=False):
+        most = 4 if close_up else 20
+        if not 0 < len(photos) <= most:
+            raise Refused(f"Give 1 to {most} photos at a time")
+        images, notes = [], []
+        for number, (photo, _) in enumerate(self.pick(photos), 1):
+            try:
+                im = decode(photo.path, 1400) if close_up else thumbnail(photo.path)
+            except Exception:
+                notes.append(f"{number}: {self.name(photo.path)} (can't be read)")
+                continue
+            if photo.crop:
+                im = im.crop([round(edge * side) for edge, side in zip(photo.crop, im.size * 2)])
+            if photo.turn != 1:
+                im = im.transpose(FLIPS[photo.turn])
+            notes.append(f"{number}: {self.name(photo.path)}")
+            images.append((number, im))
+        if images and not close_up:
+            images = [(0, self.sheet(images))]
+        content = [{"type": "text", "text": "\n".join(notes)}]
+        for _, im in images:
+            out = io.BytesIO()
+            im.save(out, "JPEG", quality=80)
+            content.append({"type": "image", "data": base64.b64encode(out.getvalue()).decode(), "mimeType": "image/jpeg"})
+        return content
+
+    @staticmethod
+    def sheet(images):
+        """One picture with a numbered preview of each photo."""
+        cell, label = 300, 22
+        columns = min(5, math.ceil(math.sqrt(len(images))))
+        sheet = Image.new("RGB", (columns * cell, math.ceil(len(images) / columns) * (cell + label)), "#111")
+        draw, font = ImageDraw.Draw(sheet), ImageFont.load_default(16)
+        for i, (number, im) in enumerate(images):
+            x, y = i % columns * cell, i // columns * (cell + label)
+            im = ImageOps.contain(im, (cell - 8, cell - 8))
+            sheet.paste(im, (x + (cell - im.width) // 2, y + label + (cell - im.height) // 2))
+            draw.text((x + 6, y + 3), str(number), fill="white", font=font)
+        return sheet
+
+    def change_photos(self, set_rating=None, add_tags=(), remove_tags=(), creator=None, copyright=None, turn=None,
+                      crop=None, original=False, preview=False, **which):
+        if original and (turn or crop):
+            raise Refused("original removes turns and crops, so it can't be combined with them")
+        add, gone = split_tags(",".join(add_tags)), {tag.casefold() for tag in split_tags(",".join(remove_tags))}
+        if crop and not (crop["right"] - crop["left"] >= 0.01 and crop["bottom"] - crop["top"] >= 0.01):
+            raise Refused("crop needs left < right and top < bottom")
+        if not (add or gone or turn or crop or original) and set_rating is creator is copyright is None:
+            raise Refused("Say what to change")
+        changes, photos = [], [photo for photo, _ in self.pick(**which)]
+        for photo in photos:
+            new = {"rating": set_rating, "creator": creator, "copyright": copyright}
+            new = {field: value.strip() if isinstance(value, str) else value
+                   for field, value in new.items() if value is not None}
+            if add or gone:
+                have = {tag.casefold() for tag in photo.tags}
+                new["tags"] = [tag for tag in photo.tags + [tag for tag in add if tag.casefold() not in have]
+                               if tag.casefold() not in gone]
+            if original:
+                new |= {"turn": 1, "crop": None}
+            if turn:
+                new["turn"] = turned(photo.turn, {"right": RIGHT, "left": LEFT, "upside_down": 3,
+                                                  "mirror": MIRROR, "flip": FLIP}[turn])
+            if crop:
+                box = tuple(crop[side] for side in ("left", "top", "right", "bottom"))
+                box = tuple(round(edge, 5) for edge in turn_box(box, new.get("turn", photo.turn), back=True))
+                new["crop"] = None if box == WHOLE else box
+            changes += [(photo, field, value) for field, value in new.items() if getattr(photo, field) != value]
+        different = len({photo.path for photo, _, _ in changes})
+        same = f". {len(photos) - different} already like that" if len(photos) > different else ""
+        if preview:
+            return f"Would change {different} of {count(len(photos))}{same}. Nothing was changed"
+        done, problem = [], ""
+        for photo, field, value in changes:
+            try:
+                write_field(photo.path, field, value)
+            except (OSError, ValueError, ET.ParseError) as e:
+                problem = f"\nStopped at {self.name(photo.path)}: {e}"
+                break
+            done.append((photo.path, field, getattr(photo, field), value))
+        if done:
+            self.undo.append(done)
+        return f"Changed {count(len({path for path, *_ in done}))}{same}{problem}"
+
+    def undo_change(self):
+        if not self.undo:
+            raise Refused("Nothing to undo")
+        step, kept, undone = self.undo.pop(), set(), set()
+        for path, field, before, after in reversed(step):
+            if path.is_file() and getattr(Photo(path), field) == after:
+                write_field(path, field, before)
+                undone.add(path)
+            else:  # the person has changed it since, or moved it
+                kept.add(path)
+        return f"Undone for {count(len(undone))}" + (
+            f". Left alone because they changed since: {', '.join(p.name for p in sorted(kept))}" if kept else "")
+
+    # ---- imports and exports run in the background
+
+    def start(self, work):
+        """Run work(cancel, progress), which returns text, and wait a while for it."""
+        if self.job and self.job["thread"].is_alive():
+            raise Refused("An import or export is still running. Call check_job first")
+        job = self.job = {"cancel": threading.Event(), "at": "starting", "result": None, "failed": False}
+
+        def run():
+            try:
+                job["result"] = work(job["cancel"], lambda text: job.update(at=text))
+            except Exception as e:
+                job["result"], job["failed"] = str(e) or type(e).__name__, True
+        job["thread"] = threading.Thread(target=run)
+        job["thread"].start()
+        return self.check_job()
+
+    def check_job(self, stop=False):
+        job = self.job
+        if not job:
+            raise Refused("Nothing is running")
+        if stop:
+            job["cancel"].set()
+        job["thread"].join(self.patience)
+        if job["thread"].is_alive():
+            return f"Still running: {job['at']}. Call check_job to wait for it"
+        if job["failed"]:
+            raise Refused(job["result"])
+        return job["result"]
+
+    @staticmethod
+    def cards():
+        while GLib.MainContext.default().iteration(False):
+            pass  # notice cards that were plugged in or taken out since
+        return cards()
+
+    def source(self, name):
+        """The card or folder to import from, mounting the card if needed."""
+        found, waiting = self.cards(), unmounted()
+        if not name:
+            choices = [str(card) for card in found] + list(waiting)
+            if len(choices) != 1:
+                raise Refused(f"Say which source to use: {', '.join(choices)}" if choices else "No card found")
+            name = choices[0]
+        if name in waiting:
+            loop, problem = GLib.MainLoop(), []
+
+            def done(volume, result):
+                try:
+                    volume.mount_finish(result)
+                except GLib.Error as e:
+                    problem.append(e.message)
+                loop.quit()
+            waiting[name].mount(Gio.MountMountFlags.NONE, None, None, done)
+            timer = GLib.timeout_add_seconds(30, lambda: loop.quit() or True)
+            loop.run()
+            GLib.source_remove(timer)
+            mount = waiting[name].get_mount()
+            if not mount:
+                raise Refused(f"Could not mount {name}: {''.join(problem) or 'it took too long'}")
+            return Path(mount.get_root().get_path())
+        path = Path(name).expanduser()
+        if not path.is_absolute() or not path.is_dir():
+            raise Refused(f"There is no card or folder {name}. Use a full path")
+        return path
+
+    def import_photos(self, source="", tags=(), preview=True):
+        source, settings = self.source(source), load_settings()
+        settings["tags"] = ", ".join(split_tags(",".join([settings["tags"], *tags])))
+
+        def work(cancel, progress):
+            progress("comparing with the library")
+            plan = ImportPlan(source, settings, cancel)
+            if cancel.is_set():
+                return "Stopped before copying anything"
+            folders = ", ".join(f"{n} to {self.name(folder)}" for folder, n in sorted(plan.folders.items()))
+            known = f"{plan.total - len(plan.new)} of {plan.total} on {source} are already imported"
+            if preview or not plan.new:
+                return f"{count(len(plan.new))} to import ({plan.bytes / 1e9:.2f} GB){': ' * bool(folders)}{folders}. {known}"
+            done = plan.run(lambda n: progress(f"{n} of {len(plan.new)} copied"))
+            return f"{count(done)} imported and checked: {folders}. {known}" if done == len(plan.new) else \
+                f"Stopped: {done} of {count(len(plan.new))} imported. Import again to continue"
+        return self.start(work)
+
+    def export_photos(self, preset, longest_side=2048, quality=85, details="no-location", preview=False, **which):
+        exporter = Exporter(DEFAULTS | {"export": preset, "export_edge": longest_side, "export_quality": quality,
+                                        "export_details": details})
+        groups = {}
+        for photo, _ in self.pick(**which):
+            groups.setdefault(photo.path.parent / EXPORT / exporter.folder, []).append(photo)
+        total = sum(map(len, groups.values()))
+        if not total:
+            raise Refused("No photos match")
+        places = ", ".join(self.name(place) for place in groups)
+        if preview:
+            return f"Would export {count(total)} to {places}"
+
+        def work(cancel, progress):
+            result, before = Counter(), 0
+            for place, photos in groups.items():
+                result += exporter.run(photos, place, lambda n: progress(f"{before + n} of {total} exported"), cancel)
+                before += len(photos)
+            size = sum((place / exporter.name(photo.path)).stat().st_size for place, photos in groups.items()
+                       for photo in photos if (place / exporter.name(photo.path)).exists())
+            texts = {"exported": "exported", "updated": "updated", "present": "already there",
+                     "unreadable": "could not be read", "stopped": "not done"}
+            return ", ".join(f"{result[k]} {text}" for k, text in texts.items() if result[k]) + \
+                f". {size / 1e6:.1f} MB in {places}"
+        return self.start(work)
+
+
 def main():
     args = sys.argv[1:]
     if len(args) > 1 or args in (["-h"], ["--help"]):
-        print(__doc__ + "\nUsage: snapstar [FOLDER]\n       snapstar --import\n\n"
+        print(__doc__ + "\nUsage: snapstar [FOLDER]\n       snapstar --import\n       snapstar --mcp\n\n"
               "Without FOLDER it opens the newest YYYY-MM folder in your library.\n"
-              "--import opens the import window straight away. Press ? in the app for the keys.")
+              "--import opens the import window straight away. Press ? in the app for the keys.\n"
+              "--mcp lets AI apps use snapstar, over the Model Context Protocol.")
         return
     if args == ["--version"]:
         return print("snapstar", VERSION)
+    if args == ["--mcp"]:
+        return Agent().serve()
     importing = args == ["--import"]
     folder = Path(args[0]).expanduser().absolute() if args and not importing else None
     if folder and not folder.is_dir():

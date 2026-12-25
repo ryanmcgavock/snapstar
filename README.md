@@ -39,6 +39,7 @@ Feel free to use or modify to suit your own needs. Cheers, and happy holidays!
 - Select several photos and rate, reject or tag them in one step
 - Rotates and mirrors in batches, and crops, without touching the originals
 - Exports resized copies for Google Photos, web pages, email or Instagram
+- Works with AI apps such as Claude, through a built-in MCP server
 - Filters by rating, tag, camera, lens, black & white or file type
 - Never modifies, moves or deletes a photo
 - Ratings are kept in `.xmp` files next to the photos, which darktable can read
@@ -193,11 +194,62 @@ everything shown. Presets:
 You can leave out the location, or all camera details. Creator and copyright are
 written into the copies unless you remove everything. Photos are never enlarged.
 
-Copies go in `export` inside the photo folder, in a folder for each preset.
+Copies go in `export` inside the photo folder, in a folder for each preset, such as
+`for email` or `for email (no location)`.
 You can export again after picking more photos: copies already there are kept,
 and made again only if you have since rotated, cropped or otherwise changed the
 photo in snapstar. Copies you edited yourself are never replaced. If you lower a
 rating later, its copy stays until you delete it.
+
+## AI apps
+
+Too lazy even to press the keys? `snapstar --mcp` is a small
+[MCP](https://modelcontextprotocol.io) server, so an AI app can do it for you.
+In Claude Code:
+
+```sh
+claude mcp add snapstar -- snapstar --mcp
+```
+
+Claude Desktop and most other apps have a settings file for this instead:
+
+```json
+{"mcpServers": {"snapstar": {"command": "snapstar", "args": ["--mcp"]}}}
+```
+
+If the app can't find it, use the full path that `which snapstar` prints.
+
+Things to ask for, cheapest first. These only need ratings, tags and dates:
+
+- **Import:** *Import my card, tag it all "holiday party" and add my copyright.*
+- **Export:** *Resize my December picks for email, without the location.*
+- **Batch fixes:** *Turn everything tagged "sideways" to the left.*
+- **Find:** *Which 5-star photos did I take with the Ricoh last month?*
+- **Tidy up tags:** *Merge "xmas" and "Christmas" into one tag.*
+- **Look back:** *Which months have I not rated yet? Which camera gets my best photos?*
+- **Year in review:** *Export every 5-star photo from this year for a photo book.*
+
+These need it to look at the pictures, which costs more, and its taste is its own:
+
+- **First cull:** *Suggest which blurry ones to reject, and the best of each burst.*
+- **Tag by content:** *Tag every photo that has a dog in it.*
+- **Straighten out:** *Find the sideways photos and turn them upright.*
+- **Crop:** *Crop my picks to squares, keeping the people in the frame.*
+- **Tell the story:** *Write captions for the family album.*
+- **Choose:** *Pick ten that tell the story of the day, and export them for Grandma.*
+
+What it can and can't do:
+
+- Originals stay untouched, as always, and it can't delete anything.
+- It only sees and changes photos in your library. Importing can also read any
+  card or folder you name, and exporting writes only to `export` folders.
+- It can undo its own changes until the AI app closes.
+- **When it looks at your photos, they are sent to the company behind your AI.**
+  That also uses far more tokens than ratings, tags and dates do.
+- It never passes on the location saved in a photo, and leaves it out of exported
+  copies unless you ask. Exact copies ("original") keep everything.
+
+An open snapstar window updates by itself, so you can watch the stars appear.
 
 ## Ratings, tags and darktable
 

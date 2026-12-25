@@ -1,9 +1,12 @@
 """Run with: python3 -m unittest discover tests"""
+import base64
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -315,6 +318,144 @@ class Edits(TempDir):
         time.sleep(0.02)
         snapstar.write_field(path, "turn", 3)
         self.assertEqual(exporter.export(photo, dest), "present")
+
+
+class Agents(TempDir):
+    def setUp(self):
+        super().setUp()
+        self.root, self.card = self.dir / "library", self.dir / "card"
+        month = self.root / "2026-12"
+        month.mkdir(parents=True)
+        (self.card / "DCIM").mkdir(parents=True)
+        for n in range(4):
+            self.shot(month / f"{n}.jpg", n)
+        self.outside = self.shot(self.dir / "secret.jpg", 9)
+        self.old = snapstar.load_settings, snapstar.LOG, snapstar.CACHE
+        snapstar.load_settings = lambda: snapstar.DEFAULTS | {"library": str(self.root)}
+        snapstar.LOG, snapstar.CACHE = self.dir / "log.tsv", self.dir / "cache"
+        self.agent = snapstar.Agent()
+
+    def tearDown(self):
+        snapstar.load_settings, snapstar.LOG, snapstar.CACHE = self.old
+        super().tearDown()
+
+    def shot(self, path, n):
+        exif = Image.Exif()
+        exif[0x0110] = "X100T" if n % 2 else "GR III"
+        exif[0x8769] = {0x9003: f"2026:12:0{n + 1} 10:00:00"}
+        exif[0x8825] = {1: "N", 2: (40.0, 1.0, 2.0)}
+        Image.effect_noise((90 + n, 60), 60).convert("RGB").save(path, exif=exif)
+        return path
+
+    def ask(self, tool, fails=False, **args):
+        result = self.agent.call(tool, args)
+        self.assertEqual(result["isError"], fails, result)
+        return result["content"][0]["text"]
+
+    def ratings(self):
+        return [p.rating for p in snapstar.scan(self.root / "2026-12")]
+
+    def test_find(self):
+        self.assertIn("2026-12: 4, 0, 4", self.ask("overview"))
+        text = self.ask("find_photos")
+        self.assertTrue(text.startswith("4 photos in 2026-12: 4 not rated"))
+        self.assertEqual(json.loads(text.splitlines()[1])["photo"], "2026-12/0.jpg")
+        self.assertEqual(len(self.ask("find_photos", folder=".", recursive=True, camera="x100").splitlines()), 3)
+        self.assertEqual(len(self.ask("find_photos", taken_from="2026-12-02", taken_to="2026-12-03").splitlines()), 3)
+        text = self.ask("find_photos", folder="2026-12", taken_from="2026-12-02", taken_to="2026-12-03", limit=1)
+        self.assertIn("1 more: use skip=1", text)
+        self.assertNotIn("40", self.ask("find_photos", details=True).replace("bytes", ""))
+
+    def test_change_and_undo(self):
+        self.assertIn("Would change 4 of 4", self.ask("change_photos", folder="2026-12", set_rating=4, preview=True))
+        self.assertEqual(self.ratings(), [0] * 4)
+        self.ask("change_photos", folder="2026-12", set_rating=4, add_tags=["a, b"], turn="right")
+        self.ask("change_photos", folder="2026-12", tag="A", remove_tags=["B"], turn="left",
+                 crop={"left": 0, "top": 0, "right": 0.5, "bottom": 1})
+        first = snapstar.scan(self.root / "2026-12")[0]
+        self.assertEqual((first.rating, first.tags, first.turn, first.crop), (4, ["a"], 1, (0, 0, 0.5, 1)))
+        self.ask("undo_change")
+        snapstar.write_field(first.path, "rating", 1)  # the person changes one in between
+        self.assertIn("Left alone because they changed since: 0.jpg", self.ask("undo_change"))
+        self.assertEqual(self.ratings(), [1, 0, 0, 0])
+        self.ask("undo_change", fails=True)
+
+    def test_refusals(self):
+        before = self.outside.read_bytes()
+        (self.root / "link").symlink_to(self.dir)
+        for bad in ("../secret.jpg", str(self.outside), "link/secret.jpg", "2026-12/../../secret.jpg", "nope.jpg"):
+            self.ask("change_photos", fails=True, photos=["2026-12/0.jpg", bad], set_rating=-1)
+            self.ask("look_at_photos", fails=True, photos=[bad])
+        for bad in ("..", "/", "link", "nope"):
+            self.ask("find_photos", fails=True, folder=bad)
+        self.ask("change_photos", fails=True, set_rating=-1)  # no photos named
+        self.ask("change_photos", fails=True, folder="2026-12")  # nothing to change
+        self.ask("change_photos", fails=True, folder="2026-12", rate=5)  # no such argument
+        self.ask("change_photos", fails=True, folder="2026-12", set_rating=6)
+        self.ask("change_photos", fails=True, folder="2026-12", set_rating=True)
+        self.ask("change_photos", fails=True, photos=["2026-12/0.jpg"], tag="x", set_rating=1)
+        self.assertEqual((self.ratings(), self.outside.read_bytes()), ([0] * 4, before))
+        self.assertFalse(snapstar.sidecar(self.outside).exists())
+
+    def test_look(self):
+        for args, sizes in (({"photos": ["2026-12/0.jpg", "2026-12/1.jpg"]}, [(600, 322)]),
+                            ({"photos": ["2026-12/1.jpg"], "close_up": True}, [(91, 60)])):
+            content = self.agent.call("look_at_photos", args)["content"]
+            images = [Image.open(io.BytesIO(base64.b64decode(c["data"]))) for c in content[1:]]
+            self.assertEqual([im.size for im in images], sizes)
+            self.assertNotIn("exif", images[0].info)
+
+    def test_import_and_export(self):
+        for n in (5, 6):
+            self.shot(self.card / "DCIM" / f"{n}.jpg", n)
+        (self.card / "DCIM/other.jpg").write_bytes((self.root / "2026-12/0.jpg").read_bytes())
+        self.assertIn("2 photos to import", self.ask("import_photos", source=str(self.card)))
+        self.assertEqual(len(self.ratings()), 4)
+        self.assertIn("2 photos imported", self.ask("import_photos", source=str(self.card), tags=["trip"], preview=False))
+        self.assertTrue(self.ask("find_photos", folder="2026-12", tag="trip").startswith("2 photos"))
+        self.ask("change_photos", photos=["2026-12/0.jpg"], set_rating=5)
+        self.assertIn("Would export 1 photo", self.ask("export_photos", preset="web", folder="2026-12", min_rating=3, preview=True))
+        self.assertIn("1 exported", self.ask("export_photos", preset="web", folder="2026-12", min_rating=3))
+        with Image.open(self.root / "2026-12/export/for the web (no location)/0.jpg") as im:
+            self.assertFalse(im.getexif().get_ifd(0x8825))
+        self.assertIn("1 already there", self.ask("export_photos", preset="web", folder="2026-12", min_rating=3))
+        self.assertIn("6 photos in .", self.ask("find_photos", folder=".", recursive=True))
+
+    def test_slow_jobs(self):
+        self.agent.patience = 0.05
+        def slow(cancel, progress):
+            progress("1 of 2")
+            cancel.wait(5)
+            return "stopped early"
+        self.assertIn("Still running: 1 of 2", self.agent.start(slow))
+        self.ask("export_photos", fails=True, preset="web", folder="2026-12")
+        self.agent.patience = 5
+        self.assertEqual(self.ask("check_job", stop=True), "stopped early")
+
+    def test_protocol(self):
+        """The real program, without a screen, as an AI app would start it."""
+        config = self.dir / "config/snapstar"
+        config.mkdir(parents=True)
+        (config / "settings.json").write_text(json.dumps({"library": str(self.root)}))
+        env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+        env |= {"XDG_CONFIG_HOME": str(self.dir / "config"), "XDG_DATA_HOME": str(self.dir / "data"),
+                "XDG_CACHE_HOME": str(self.dir / "cache")}
+        def ask(n, method, **params):
+            return {"jsonrpc": "2.0", "id": n, "method": method, "params": params}
+        sent = [ask(1, "initialize", protocolVersion="2025-06-18", capabilities={}, clientInfo={"name": "t"}),
+                {"jsonrpc": "2.0", "method": "notifications/initialized"}, ask(2, "tools/list"),
+                ask("three", "tools/call", name="find_photos", arguments={}), ask(4, "resources/list"),
+                ask(5, "tools/call", name="nope"), ask(6, "ping")]
+        text = "\n".join(map(json.dumps, sent)) + "\nnot json\n"
+        done = subprocess.run([sys.executable, "-B", snapstar.__file__, "--mcp"], input=text, env=env,
+                              capture_output=True, text=True, timeout=30)
+        got = [json.loads(line) for line in done.stdout.splitlines()]
+        self.assertEqual([m["id"] for m in got], [1, 2, "three", 4, 5, 6, None])
+        self.assertEqual(got[0]["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual(len(got[1]["result"]["tools"]), len(snapstar.TOOLS))
+        self.assertTrue(got[2]["result"]["content"][0]["text"].startswith("4 photos"))
+        self.assertEqual([m["error"]["code"] for m in (got[3], got[4], got[6])], [-32601, -32602, -32700])
+        self.assertEqual(got[5]["result"], {})
 
 
 class Metadata(TempDir):
