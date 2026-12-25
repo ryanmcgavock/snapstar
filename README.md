@@ -75,7 +75,8 @@ copy stays there and snapstar tells you, so you can remove it yourself.
 
 ## Import
 
-Pick a camera card or any folder, check the preview, then import. Photos, raw
+Pick a camera card or any folder, check the preview, then import. A card that
+is plugged in but not mounted is listed too, and is mounted when you pick it. Photos, raw
 files and videos are copied into a folder per month by the date they were taken.
 The card is only read, and each copy is compared with its original.
 

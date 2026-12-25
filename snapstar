@@ -394,6 +394,18 @@ def cards():
     return [Path(root) for root in roots if root and Path(root, "DCIM").is_dir()]
 
 
+def unmounted():
+    """Cards and USB drives that are plugged in but not mounted, by device."""
+    found = {}
+    for volume in Gio.VolumeMonitor.get().get_volumes():
+        device, drive = volume.get_identifier("unix-device") or "", volume.get_drive()
+        removable = device.startswith("/dev/mmcblk") or drive and (
+            drive.is_removable() or drive.is_media_removable())
+        if device and removable and volume.can_mount() and not volume.get_mount():
+            found[device] = volume
+    return found
+
+
 # ---------------------------------------------------------------- image loading
 
 def decode(path, size=None):
@@ -828,17 +840,19 @@ class Import(Dialog):
         self.options, self.start, self.cancel_button = self.buttons(
             ("Options…", lambda: Options(self, app, self.look), False),
             ("Import", self.run, True), ("Cancel", self.close, True))
-        self.plan, self.running, self.chosen = None, False, None
+        self.plan, self.running, self.chosen, self.closed = None, False, None, False
         self.cancel = threading.Event()
         monitor = Gio.VolumeMonitor.get()
         self.signals = [(monitor, monitor.connect(name, lambda *_: self.list_cards()))
-                        for name in ("mount-added", "mount-removed")]
+                        for name in ("mount-added", "mount-removed", "volume-added", "volume-removed")]
+        self.volumes, self.mounting = {}, None
         self.connect("destroy", self.on_destroy)
         self.source.connect("changed", self.look)
         self.show_all()
         self.list_cards()
 
     def on_destroy(self, _):
+        self.closed = True
         self.cancel.set()
         for monitor, signal in self.signals:
             monitor.disconnect(signal)
@@ -851,6 +865,9 @@ class Import(Dialog):
         self.source.remove_all()
         for path in dict.fromkeys(cards() + ([Path(self.chosen)] if self.chosen else [])):
             self.source.append(str(path), path.name or str(path))
+        self.volumes = unmounted()
+        for device, volume in self.volumes.items():
+            self.source.append(device, f"{volume.get_name()} (not mounted)")
         if not (before and self.source.set_active_id(before)):
             self.source.set_active(0)
         self.source.handler_unblock_by_func(self.look)
@@ -875,7 +892,11 @@ class Import(Dialog):
         self.into.set_text(f"{library(settings)}  ·  {FOLDERS.get(settings['folders'], settings['folders'])}")
         source = self.source.get_active_id()
         if not source:
-            return self.summary.set_text("Insert a camera card, or choose a folder.")
+            return self.summary.set_text(
+                "No card found. Insert one, or choose a folder.\nIf a card is already in, take it out and "
+                "put it back. If it still doesn't show up, the computer isn't detecting it.")
+        if source in self.volumes:
+            return self.mount(source)
         self.summary.set_text("Looking at the photos…")
 
         def work():
@@ -903,6 +924,34 @@ class Import(Dialog):
             self.start.set_label(f"Import {n}" if n else "Nothing new")
 
         threading.Thread(target=work, daemon=True).start()
+
+    def mount(self, device):
+        """Mount a card, then look at it."""
+        volume = self.volumes[device]
+        self.summary.set_text(f"Mounting {volume.get_name()}…")
+        if self.mounting:
+            return
+        self.mounting, cancel = device, self.cancel
+
+        def done(volume, result):
+            self.mounting = None
+            problem = ""
+            try:
+                volume.mount_finish(result)
+            except GLib.Error as e:
+                problem = e.message
+            if self.closed:
+                return
+            mount = volume.get_mount()
+            root = mount and mount.get_root().get_path()
+            if root:
+                self.chosen = root
+                self.list_cards()
+                self.source.set_active_id(root)
+            elif self.cancel is cancel or problem:
+                self.summary.set_text(f"Could not mount {volume.get_name()}: {problem or 'no folder appeared'}")
+
+        volume.mount(Gio.MountMountFlags.NONE, Gtk.MountOperation(parent=self), None, done)
 
     def run(self):
         plan, self.running = self.plan, True
