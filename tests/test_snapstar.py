@@ -143,17 +143,8 @@ class Files(TempDir):
         for name, when in (("b.JPG", 1), ("a.jpg", 2), ("c.png", 3)):
             os.utime(self.photo(name, format="PNG" if name == "c.png" else "JPEG"), (when, when))
         (self.dir / "clip.mov").touch()
-        (self.dir / "upload").mkdir()
+        (self.dir / "export").mkdir()
         self.assertEqual([p.path.name for p in snapstar.scan(self.dir)], ["b.JPG", "a.jpg", "c.png"])
-
-    def test_picks(self):
-        photos = [(self.photo(f"{r}.jpg"), r) for r in (-1, 0, 2, 3, 5)]
-        dest = self.dir / "upload"
-        self.assertEqual(snapstar.copy_picks(photos, dest), (2, 0, 0))
-        self.assertEqual(sorted(p.name for p in dest.iterdir()), ["3.jpg", "5.jpg"])
-        photos[3] = (photos[3][0], 1)
-        self.assertEqual(snapstar.copy_picks(photos, dest), (0, 1, 1))
-        self.assertTrue((dest / "3.jpg").exists())
 
     def test_decode_applies_orientation(self):
         exif = Image.Exif()
@@ -180,6 +171,75 @@ class Files(TempDir):
     def test_no_embedded_preview(self):
         with self.assertRaises(Exception), Image.open(self.photo()) as photo:
             snapstar.embedded(photo)
+
+
+class Exporting(TempDir):
+    def setUp(self):
+        super().setUp()
+        self.dest = self.dir / "out"
+
+    def shot(self, name="a.jpg", size=(600, 400), turn=1, **kw):
+        exif = Image.Exif()
+        exif[0x0110], exif[0x0112] = "X100T", turn
+        exif[0x8769] = {0x9003: "2026:12:20 10:00:00", 0x927C: b"x" * 500}
+        exif[0x8825] = {1: "N", 2: (40.0, 1.0, 2.0)}
+        path = self.dir / name
+        Image.effect_noise(size, 60).convert("RGB").save(path, exif=exif, quality=97, **kw)
+        return snapstar.Photo(path)
+
+    def export(self, photos, **settings):
+        exporter = snapstar.Exporter(snapstar.DEFAULTS | settings)
+        result = exporter.run(photos, self.dest / exporter.folder)
+        return dict(result), {p.name: p for p in (self.dest / exporter.folder).iterdir()}
+
+    def test_sizes(self):
+        def fit(preset, *size):
+            return snapstar.Exporter(snapstar.DEFAULTS | {"export": preset}).fit(*size)
+        self.assertEqual(fit("google", 4896, 3264), (4896, 3264))
+        w, h = fit("google", 6000, 4000)
+        self.assertTrue(15.9e6 < w * h <= 16e6 and abs(w / h - 1.5) < 0.001)
+        self.assertEqual(fit("web", 6000, 4000), (2048, 1365))
+        self.assertEqual(fit("web", 800, 600), (800, 600))
+        self.assertEqual(fit("instagram", 4000, 6000), (1080, 1620))
+
+    def test_details(self):
+        photo = self.shot(turn=6)
+        before = photo.path.read_bytes()
+        photo.creator, photo.copyright = "Ann é", "CC0"
+        for details, gps, camera in (("all", True, "X100T"), ("no-location", False, "X100T"), ("none", False, None)):
+            result, files = self.export([photo], export="custom", export_edge=300, export_details=details)
+            self.assertEqual(result, {"exported": 1})
+            with Image.open(files["a.jpg"]) as im:
+                exif = im.getexif()
+                self.assertEqual((im.size, exif.get(0x0110), bool(exif.get_ifd(0x8825)), exif.get(0x0112)),
+                                 ((200, 300), camera, gps, None))
+                self.assertEqual("exif" in im.info, details != "none")
+                if camera:
+                    shot = exif.get_ifd(0x8769)
+                    self.assertEqual((shot[0x9003], 0x927C in shot, exif[0x8298]),
+                                     ("2026:12:20 10:00:00", False, "CC0"))
+        self.assertEqual(photo.path.read_bytes(), before)
+
+    def test_repeats_and_originals(self):
+        photo = self.shot()
+        result, files = self.export([photo], export="original")
+        self.assertEqual((result, files["a.jpg"].read_bytes()), ({"exported": 1}, photo.path.read_bytes()))
+        self.assertEqual(self.export([photo], export="original")[0], {"present": 1})
+
+    def test_never_larger_than_the_original(self):
+        photo = self.shot()
+        with Image.open(photo.path) as im:
+            im.save(photo.path, quality=20)
+        _, files = self.export([photo], export="google")
+        self.assertEqual(files["a.jpg"].read_bytes(), photo.path.read_bytes())
+
+    def test_other_formats_and_bad_files(self):
+        Image.new("RGBA", (50, 40), (255, 0, 0, 0)).save(self.dir / "a.png")
+        (self.dir / "bad.jpg").write_bytes(b"nope")
+        result, files = self.export([snapstar.Photo(self.dir / n) for n in ("a.png", "bad.jpg")], export="web")
+        self.assertEqual((result, list(files)), ({"exported": 1, "unreadable": 1}, ["a.png.jpg"]))
+        with Image.open(files["a.png.jpg"]) as im:
+            self.assertEqual((im.format, im.getpixel((5, 5))), ("JPEG", (255, 255, 255)))
 
 
 class Metadata(TempDir):

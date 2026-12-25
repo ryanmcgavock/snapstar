@@ -2,7 +2,7 @@
 
 A small, dark, keyboard-driven photo importer and culler for Linux. Import a
 camera card into monthly folders, give each photo 1-5 stars or reject it, then
-copy the best ones into a folder to upload.
+export the best ones at the right size for sharing.
 
 > **AI-generated software.** The code, tests and documentation here were written
 > by Claude, Anthropic's AI model, at the owner's direction. It is in the public
@@ -15,6 +15,7 @@ copy the best ones into a folder to upload.
 - Imports from a card or folder, checks every copy and skips what it already has
 - Grid, single photo, filmstrip, compare 2 and compare 4
 - Select several photos and rate, reject or tag them in one step
+- Exports resized copies for Google Photos, web pages, email or Instagram
 - Filters by rating, tag, camera, lens, black & white or file type
 - Never modifies, moves or deletes a photo
 - Ratings are kept in `.xmp` files next to the photos, which darktable can read
@@ -69,7 +70,7 @@ clickable. Double-click a photo to enlarge it, and again to zoom.
 | `Z` | Zoom to 100%, drag to pan |
 | `Shift` + `1` - `5` | Show only that many stars or more |
 | `Shift` + `X` / `N` / `Shift` + `0` | Show rejected / not rated / everything |
-| `P` | Copy photos with 3 or more stars to `upload` inside the folder |
+| `E` | Export copies for sharing |
 | `M` | Show or hide photo details |
 | `Ctrl` + `I` | Import from a card or folder |
 | `Ctrl` + `,` | Options |
@@ -77,9 +78,6 @@ clickable. Double-click a photo to enlarge it, and again to zoom.
 | `I` / `F11` | Hide or show the bars / full screen |
 | `?` | Show the keys |
 | `Q` | Quit |
-
-`P` skips files that are already in `upload`. If you lower a rating later, the
-copy stays there and snapstar tells you, so you can remove it yourself.
 
 ## Import
 
@@ -111,6 +109,27 @@ photo you are looking at.
 Press `T`, type one or more tags with commas between them, then `Enter`. Tags
 already used in the folder can be ticked with the mouse. The Filter menu can show
 one tag, or photos with no tags.
+
+## Export
+
+Press `E` to make copies of the selected photos, those with 3 or more stars, or
+everything shown. Presets:
+
+| Preset | Size | JPEG quality |
+|---|---|---|
+| Google Photos | up to 16 MP, the limit for its Storage saver | 90 |
+| Web page | 2048 px on the longest side | 85 |
+| Email and messages | 1600 px on the longest side | 80 |
+| Instagram | 1080 px wide, not cropped | 90 |
+| Original files | unchanged | |
+| Custom | your choice | your choice |
+
+You can leave out the location, or all camera details. Creator and copyright are
+written into the copies unless you remove everything. Photos are never enlarged.
+
+Copies go in `export` inside the photo folder, in a folder for each preset.
+Files already there are left as they are, so you can export again after picking
+more photos. If you lower a rating later, its copy stays until you delete it.
 
 ## Ratings, tags and darktable
 

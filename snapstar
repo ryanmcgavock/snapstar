@@ -19,6 +19,7 @@ import threading
 import warnings
 import xml.etree.ElementTree as ET
 from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from xml.sax.saxutils import escape, unescape
@@ -37,7 +38,7 @@ warnings.simplefilter("ignore", Image.DecompressionBombWarning)
 EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
 REJECT = -1
 PICK = 3  # this many stars or more counts as a pick
-UPLOAD = "upload"
+EXPORT = "export"  # the folder exported copies go in
 THUMB = 512
 TINY = 160  # the preview cameras embed in each JPEG
 
@@ -54,7 +55,8 @@ LOG = xdg("XDG_DATA_HOME", ".local/share") / "imported.tsv"
 
 MONTHLY = "%Y-%m"
 DEFAULTS = {"library": "", "folders": MONTHLY, "rename": False, "creator": "", "copyright": "",
-            "tags": "", "recent_tags": [], "panel": False, "last": ""}
+            "tags": "", "recent_tags": [],
+            "export": "google", "export_edge": 2048, "export_quality": 85, "export_details": "all", "panel": False, "last": ""}
 
 
 def load_settings():
@@ -253,27 +255,6 @@ def default_folder(settings):
     return max(months, default=last if last.is_dir() else root)
 
 
-def copy_picks(photos, dest):
-    """Copy picks into dest. Returns (copied, already there, there but no longer a pick)."""
-    copied = present = stale = 0
-    for photo, rating in photos:
-        target = dest / photo.name
-        if rating < PICK:
-            stale += target.exists()
-        elif target.exists():
-            present += 1
-        else:
-            dest.mkdir(exist_ok=True)
-            part = dest / f".{photo.name}.part"
-            try:
-                shutil.copy2(photo, part)
-                os.replace(part, target)
-            finally:
-                part.unlink(missing_ok=True)
-            copied += 1
-    return copied, present, stale
-
-
 # ---------------------------------------------------------------- metadata
 
 TYPES = {"JPEG": "JPG", "MPO": "JPG"}
@@ -412,7 +393,7 @@ class ImportPlan:
         self.new, self.known, self.total, claimed = [], [], len(files), set()
         have = {}  # every file in the library and in this import, by size
         for folder, inside, names in os.walk(dest):
-            inside[:] = [d for d in inside if d != UPLOAD and not d.startswith(".")]
+            inside[:] = [d for d in inside if d != EXPORT and not d.startswith(".")]
             for name in names:
                 if os.path.splitext(name)[1].lower() in IMPORTABLE:
                     path = Path(folder, name)
@@ -484,6 +465,131 @@ def unmounted():
         if device and removable and volume.can_mount() and not volume.get_mount():
             found[device] = volume
     return found
+
+
+# ---------------------------------------------------------------- exporting
+
+# name, then the most pixels, longest side and width to allow (0 for no limit), and JPEG quality
+PRESETS = {"google": ("Google Photos (16 MP)", 16_000_000, 0, 0, 90),
+           "web": ("Web page (2048 px)", 0, 2048, 0, 85),
+           "message": ("Email and messages (1600 px)", 0, 1600, 0, 80),
+           "instagram": ("Instagram (1080 px wide)", 0, 0, 1080, 90),
+           "original": ("Original files, unchanged", 0, 0, 0, 0),
+           "custom": ("Custom…", 0, 0, 0, 0)}
+DETAILS = {"all": "Keep camera details and location", "no-location": "Keep camera details, remove location",
+           "none": "Remove everything"}
+
+
+class Exporter:
+    """Makes copies for sharing. The settings decide their size, quality and details."""
+
+    def __init__(self, settings):
+        self.preset, self.details = settings["export"], settings["export_details"]
+        _, self.pixels, self.edge, self.width, self.quality = PRESETS[self.preset]
+        name = self.preset
+        if name == "custom":
+            self.edge, self.quality = settings["export_edge"], settings["export_quality"]
+            name = f"{self.edge}px-q{self.quality}"
+        # Every kind of export has its own folder, so none is mistaken for another.
+        self.folder = name if self.preset == "original" or self.details == "all" else f"{name}-{self.details}"
+
+    def name(self, path):
+        if self.preset == "original" or path.suffix.lower() in (".jpg", ".jpeg"):
+            return path.name
+        return path.name + ".jpg"
+
+    def fit(self, w, h):
+        scale = min(1, self.edge / max(w, h) if self.edge else 1, self.width / w if self.width else 1,
+                    math.sqrt(self.pixels / (w * h)) if self.pixels else 1)
+        return max(1, int(w * scale + 0.001)), max(1, int(h * scale + 0.001))
+
+    def render(self, photo):
+        """(JPEG data, size), or (None, size) when the original file is the best copy."""
+        with Image.open(photo.path) as im:
+            w, h = im.size
+            turned = im.getexif().get(0x0112, 1) in (5, 6, 7, 8)
+            size = self.fit(*((h, w) if turned else (w, h)))
+            if self.preset == "original":
+                return None, size
+            icc, jpeg = im.info.get("icc_profile"), im.format in ("JPEG", "MPO")
+            im.draft("RGB", size[::-1] if turned else size)
+            im = ImageOps.exif_transpose(im)
+            if im.mode in ("RGBA", "LA", "P"):  # JPEG has no transparency
+                im = im.convert("RGBA")
+                im = Image.alpha_composite(Image.new("RGBA", im.size, "white"), im)
+            im = im.convert("RGB")
+            exif = self.exif(photo, im.getexif() if self.details != "none" else None, size)
+        if im.size != size:
+            im = im.resize(size, Image.LANCZOS)
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=self.quality, optimize=True, progressive=True,
+                exif=exif if len(exif) else b"", icc_profile=icc)
+        if jpeg and self.details == "all" and size == ((h, w) if turned else (w, h)) \
+                and out.tell() >= photo.path.stat().st_size:
+            return None, size
+        return out.getvalue(), size
+
+    def exif(self, photo, old, size):
+        """The details worth passing on, with the photo's own credit."""
+        exif = Image.Exif()
+        if old is None:
+            return exif
+        for tag in (0x010E, 0x010F, 0x0110, 0x0132, 0x013B, 0x8298):  # description, camera, date, credit
+            if old.get(tag):
+                exif[tag] = old[tag]
+        shot = dict(old.get_ifd(IFD.Exif))
+        for tag in (0x927C, IFD.Interop):  # maker notes are large and no longer valid
+            shot.pop(tag, None)
+        if shot:
+            shot[0xA002], shot[0xA003] = size
+            exif[IFD.Exif] = shot
+        if self.details == "all" and old.get_ifd(IFD.GPSInfo):
+            exif[IFD.GPSInfo] = dict(old.get_ifd(IFD.GPSInfo))
+        for tag, text in ((0x013B, photo.creator), (0x8298, photo.copyright)):
+            if text:
+                exif[tag] = text
+        return exif
+
+    def export(self, photo, dest):
+        """Write one copy into dest. Returns "exported" or "present"."""
+        target = dest / self.name(photo.path)
+        if target.exists():
+            return "present"
+        data, _ = self.render(photo)
+        dest.mkdir(parents=True, exist_ok=True)
+        part = dest / f".{target.name}.part"
+        try:
+            if data is None:
+                shutil.copyfile(photo.path, part)
+            else:
+                part.write_bytes(data)
+            st = photo.path.stat()
+            os.utime(part, ns=(st.st_atime_ns, st.st_mtime_ns))
+            os.replace(part, target)
+        finally:
+            part.unlink(missing_ok=True)
+        return "exported"
+
+    def run(self, photos, dest, progress=lambda done: None, cancel=threading.Event()):
+        """Export all photos, a few at a time. Returns how many ended up in each state."""
+        def one(photo):
+            if cancel.is_set():
+                return "stopped"
+            try:
+                return self.export(photo, dest)
+            except OSError as e:
+                if e.errno:  # a full or read-only disk, rather than one bad photo
+                    cancel.set()
+                    raise
+                return "unreadable"
+            except (ValueError, SyntaxError):
+                return "unreadable"
+        result = Counter()
+        with ThreadPoolExecutor(3) as pool:
+            for i, state in enumerate(pool.map(one, photos), 1):
+                result[state] += 1
+                progress(i)
+        return result
 
 
 # ---------------------------------------------------------------- image loading
@@ -661,6 +767,8 @@ CSS = b"""
 .dialog label, .dialog checkbutton { color: #c8c8c8; font-size: 13px; }
 .dialog button, .dialog entry { background: #2a2a2a; color: #dcdcdc; border: 1px solid #3a3a3a;
     box-shadow: none; text-shadow: none; caret-color: #dcdcdc; }
+.dialog spinbutton { background: #2a2a2a; color: #dcdcdc; border: 1px solid #3a3a3a; box-shadow: none; }
+.dialog spinbutton entry, .dialog spinbutton button { background: none; border: none; }
 .dialog button:hover, .dialog entry:focus { background: #343434; border-color: #555; }
 .dialog button:disabled, .dialog button:disabled label { color: #6a6a6a; }
 .dialog check { background: #2a2a2a; border: 1px solid #555; color: #e0b34d; }
@@ -699,7 +807,7 @@ HELP = [
     ("Show only", [("Shift + 1 – 5", "that many stars or more"), ("Shift + X", "rejected"),
                    ("N", "not rated yet"), ("Shift + 0", "everything")]),
     ("Files", [("Ctrl + I", "import from a card or folder"), ("O", "open another folder"),
-               ("P", f"copy {PICK}+ star photos to “{UPLOAD}”"), ("Ctrl + ,", "options"),
+               ("E", "export copies for sharing"), ("Ctrl + ,", "options"),
                ("Q", "quit")]),
 ]
 
@@ -736,8 +844,8 @@ ICONS = {
     "smaller": [("line", 4, 8, 12, 8)],
     "larger": [("line", 4, 8, 12, 8), ("line", 8, 4, 8, 12)],
     "undo": [("line", 6, 2.5, 2.5, 6, 6, 9.5), ("line", 2.5, 6, 10, 6, 12.5, 7, 13.5, 9.5, 12.5, 12, 10, 13, 6, 13)],
-    "picks": [("line", 8, 13.5, 2.5, 8, 2, 5.5, 3.5, 3.3, 6, 3.2, 8, 5.2, 10, 3.2, 12.5, 3.3, 14, 5.5,
-               13.5, 8, 8, 13.5)],
+    "export": [("line", 8, 9.7, 8, 2.2), ("line", 4.8, 5.3, 8, 2, 11.2, 5.3),
+               ("line", 2, 10, 2, 13.5, 14, 13.5, 14, 10)],
     "import": [("line", 8, 2, 8, 9.5), ("line", 4.8, 6.5, 8, 9.7, 11.2, 6.5),
                ("line", 2, 10, 2, 13.5, 14, 13.5, 14, 10)],
     "filter": [("line", 2, 4, 14, 4), ("line", 4.5, 8, 11.5, 8), ("line", 7, 12, 9, 12)],
@@ -802,12 +910,15 @@ class Dialog(Gtk.Window):
         self.connect("key-press-event", lambda _, e: e.keyval == Gdk.KEY_Escape and (self.close() or True))
 
     def row(self, text, *widgets):
-        self.grid.attach(Gtk.Label(label=text, xalign=1), 0, self.rows, 1, 1)
+        """Add a line to the form. Returns its two halves."""
+        label = Gtk.Label(label=text, xalign=1)
+        self.grid.attach(label, 0, self.rows, 1, 1)
         box = Gtk.Box(spacing=8)
         for i, widget in enumerate(widgets):
             box.pack_start(widget, i == 0, True, 0)
         self.grid.attach(box, 1, self.rows, 1, 1)
         self.rows += 1
+        return label, box
 
     def wide(self, widget):
         self.grid.attach(widget, 0, self.rows, 2, 1)
@@ -1069,6 +1180,188 @@ class Import(Dialog):
         threading.Thread(target=work).start()  # not a daemon: finish the current file on quit
 
 
+class Export(Dialog):
+    """Choose what to export and how, with a preview of the size."""
+
+    def __init__(self, app):
+        super().__init__(app, "Export")
+        now = app.settings
+        selected = app.targets() if app.selecting() else []
+        self.sets = {"selected": ("selected", selected),
+                     "picks": (f"with {PICK} or more stars", [p for p in app.photos if p.rating >= PICK]),
+                     "shown": ("shown now", app.shown[:]),
+                     "current": ("open now", [app.current()] if app.shown else [])}
+        self.which = Gtk.ComboBoxText()
+        for key, (text, photos) in self.sets.items():
+            if photos:
+                self.which.append(key, f"{count(len(photos))} {text}")
+        self.which.set_active(0)
+        self.row("Export", self.which)
+        self.preset = Gtk.ComboBoxText()
+        for key, (name, *_) in PRESETS.items():
+            self.preset.append(key, name)
+        self.preset.set_active_id(now["export"] if now["export"] in PRESETS else "google")
+        self.row("For", self.preset)
+        self.edge = Gtk.SpinButton.new_with_range(200, 12000, 100)
+        self.edge.set_value(now["export_edge"])
+        self.quality = Gtk.SpinButton.new_with_range(30, 100, 5)
+        self.quality.set_value(now["export_quality"])
+        self.custom = [self.row("Longest side", self.edge, Gtk.Label(label="pixels")),
+                       self.row("Quality", self.quality, Gtk.Label(label="of 100"))]
+        self.details = Gtk.ComboBoxText()
+        for key, name in DETAILS.items():
+            self.details.append(key, name)
+        self.details.set_active_id(now["export_details"] if now["export_details"] in DETAILS else "all")
+        self.detail_row = self.row("Details", self.details)
+        self.parent_folder = app.folder / EXPORT
+        self.place = Gtk.Button(label="")
+        self.place.get_child().set_ellipsize(Pango.EllipsizeMode.START)
+        self.place.get_child().set_max_width_chars(44)
+        self.place.set_tooltip_text("Choose another folder")
+        self.place.connect("clicked", self.pick_place)
+        self.row("Into", self.place)
+        self.summary = self.note()
+        self.progress = Gtk.ProgressBar()
+        self.wide(self.progress)
+        self.web, self.start, self.open_button, self.cancel_button = self.buttons(
+            ("Open Google Photos", lambda: self.show_uri("https://photos.google.com/"), False),
+            ("Export", self.run, True), ("Open folder", lambda: self.show_uri(self.dest().as_uri()), True),
+            ("Cancel", self.close, True))
+        self.cancel, self.timer, self.running = threading.Event(), 0, False
+        self.connect("destroy", self.on_destroy)
+        self.show_all()
+        self.web.hide()
+        self.open_button.hide()
+        for widget in (self.which, self.preset, self.details):
+            widget.connect("changed", self.look)
+        for widget in (self.edge, self.quality):
+            widget.connect("value-changed", self.look)
+        self.look()
+
+    def on_destroy(self, _):
+        self.cancel.set()
+        if self.timer:
+            GLib.source_remove(self.timer)
+
+    def show_uri(self, uri):
+        try:
+            Gtk.show_uri_on_window(self, uri, Gdk.CURRENT_TIME)
+        except GLib.Error as e:
+            self.summary.set_text(f"Could not open it: {e.message}")
+
+    def pick_place(self, _):
+        folder = self.choose_folder("Export into", self.app.folder)
+        if folder:
+            self.parent_folder = Path(folder)
+            self.look()
+
+    def photos(self):
+        key = self.which.get_active_id()
+        return self.sets[key][1] if key else []
+
+    def exporter(self):
+        return Exporter(self.app.settings)
+
+    def dest(self):
+        return self.parent_folder / self.exporter().folder
+
+    def look(self, *_):
+        """Remember the choices and estimate the result from a few photos."""
+        settings = self.app.settings
+        settings.update(export=self.preset.get_active_id(), export_edge=self.edge.get_value_as_int(),
+                        export_quality=self.quality.get_value_as_int(),
+                        export_details=self.details.get_active_id())
+        for row in self.custom:
+            for widget in row:
+                widget.set_visible(settings["export"] == "custom")
+        for widget in self.detail_row:
+            widget.set_visible(settings["export"] != "original")
+        self.place.get_child().set_text(str(self.dest()))
+        self.cancel.set()
+        self.cancel = cancel = threading.Event()
+        photos, exporter = self.photos(), self.exporter()
+        self.start.set_sensitive(bool(photos))
+        self.start.set_label(f"Export {len(photos)}" if photos else "Export")
+        if not photos:
+            return self.summary.set_text("No photos to export.")
+        self.summary.set_text("Working out the size…\n")
+
+        def work():
+            before = after = 0
+            example = ""
+            for photo in photos[::max(1, len(photos) // 3)][:3]:
+                if cancel.is_set():
+                    return
+                try:
+                    data, (w, h) = exporter.render(photo)
+                except Exception:  # an unreadable photo is reported when exporting
+                    continue
+                size = photo.path.stat().st_size
+                before += size
+                after += len(data) if data else size
+                example = example or f"{photo.path.name} becomes {w} × {h}, {(len(data) if data else size) / 1e6:.1f} MB"
+            total = sum(photo.path.stat().st_size for photo in photos)
+            text = "These photos can't be read."
+            if before:
+                about = "" if exporter.preset == "original" else "about "
+                text = f"{total / 1e6:.0f} MB of photos, {about}{total * after / before / 1e6:.0f} MB exported\n{example}"
+            GLib.idle_add(lambda: cancel.is_set() or self.summary.set_text(text) and None)
+
+        def begin():
+            self.timer = 0
+            threading.Thread(target=work, daemon=True).start()
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(250, begin)  # wait until the numbers stop changing
+
+    def run(self):
+        self.app.remember()
+        self.cancel.set()
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        self.cancel = cancel = threading.Event()
+        photos, exporter, dest = self.photos(), self.exporter(), self.dest()
+        self.running = True
+        for widget in (self.which, self.preset, self.edge, self.quality, self.details, self.place, self.start):
+            widget.set_sensitive(False)
+        self.cancel_button.set_label("Stop")
+
+        def step(done):
+            if self.running and not cancel.is_set():
+                self.progress.set_fraction(done / len(photos))
+                self.summary.set_text(f"{done} of {len(photos)}\n")
+
+        def work():
+            try:
+                result, problem = exporter.run(photos, dest, lambda n: GLib.idle_add(step, n), cancel), ""
+            except OSError as e:
+                result, problem = Counter(), e.strerror or str(e)
+            GLib.idle_add(finish, result, problem)
+
+        def finish(result, problem):
+            self.running = False
+            names = {exporter.name(photo.path) for photo in photos}
+            extra = sum(p.is_file() and not p.name.startswith(".") and p.name not in names
+                        for p in dest.iterdir()) if dest.is_dir() else 0
+            parts = [f"{count(result['exported'])} exported"]
+            parts += [f"{result[k]} {text}" for k, text in (
+                ("present", "already there"), ("unreadable", "could not be read"), ("stopped", "not done")) if result[k]]
+            text = f"Export stopped: {problem}" if problem else ", ".join(parts)
+            if extra and not problem:
+                text += f"\n{count(extra)} from earlier exports also in that folder"
+            self.app.say(text.replace("\n", ". "), 8)
+            if cancel.is_set() and not problem and not result["exported"] and not self.get_visible():
+                return
+            self.summary.set_text(text)
+            self.cancel_button.set_label("Close")
+            self.start.hide()
+            self.open_button.set_visible(dest.is_dir())
+            self.web.set_visible(exporter.preset in ("google", "original") and dest.is_dir())
+
+        threading.Thread(target=work).start()
+
+
 def count(n):
     return "1 photo" if n == 1 else f"{n} photos"
 
@@ -1079,6 +1372,7 @@ class Tagger(Gtk.Popover):
     def __init__(self, app, button):
         super().__init__(relative_to=button)
         self.app, self.photos = app, []
+        self.set_transitions_enabled(False)  # keys pressed during a fade would be lost
         self.get_style_context().add_class("dialog")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
         self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=30)
@@ -1208,7 +1502,6 @@ class Window(Gtk.Window):
         self.zoom, self.center = False, [0.5, 0.5]
         self.advance, self.info, self.help, self.full = True, True, False, False
         self.message, self.timer = "", 0
-        self.copying = False
         self.size = (1280, 800)
         self.hits, self.stars = [], []
         self.drag, self.wheel = None, 0
@@ -1270,7 +1563,7 @@ class Window(Gtk.Window):
         self.tag_button = button("tag", "Tags", "Add or remove tags (T)", lambda: self.tagger.open(), end=True)
         self.tagger = Tagger(self, self.tag_button)
         button("details", "Details", "Show or hide photo details (M)", press("m"), end=True)
-        button("picks", "Copy picks", f"Copy {PICK}+ star photos to “{UPLOAD}” (P)", self.picks, end=True)
+        button("export", "Export", "Make copies for sharing (E)", lambda: Export(self), end=True)
         button("undo", "Undo", "Undo the last rating (U)", self.undo_last, end=True)
         return self.bar
 
@@ -1310,7 +1603,8 @@ class Window(Gtk.Window):
             [("stars", f"{n} star{'s' * (n > 1)}", str(n), rate(n)) for n in range(5, 0, -1)]
             + [("unrated", "Clear rating", "0", rate(0)), ("rejected", "Reject", "X", rate(REJECT)), None,
                ("tag", "Tags…", "T", lambda: GLib.idle_add(self.tagger.open)),
-               ("details", "Creator and copyright…", "D", lambda: Credit(self)), None,
+               ("details", "Creator and copyright…", "D", lambda: Credit(self)),
+               ("export", "Export…", "E", lambda: Export(self)), None,
                ("all", "Select everything shown", "Ctrl+A", self.select_all)])
         self.context.attach_to_widget(self.area)
         self.context.popup_at_pointer(event)
@@ -1588,36 +1882,6 @@ class Window(Gtk.Window):
             self.cur = max(0, min(len(self.shown) - 1, self.cur + step))
             self.follow = True
 
-    def picks(self):
-        if self.copying:
-            return
-        jobs = [(p.path, p.rating) for p in self.photos]
-        n = sum(r >= PICK for _, r in jobs)
-        if not n:
-            return self.say(f"No photos with {PICK} or more stars yet")
-        dest = self.folder / UPLOAD
-        self.copying = True
-        where = f"{self.folder.name}/{UPLOAD}"
-        self.say(f"Copying picks to {where} …", 0)
-
-        def work():
-            try:
-                copied, present, stale = copy_picks(jobs, dest)
-                text = f"{copied} copied to {where}"
-                if present:
-                    text += f", {present} already there"
-                if stale:
-                    text += f". {stale} in there no longer rated {PICK}+"
-            except OSError as e:
-                text = f"Copy failed: {e}"
-            GLib.idle_add(done, text)
-
-        def done(text):
-            self.copying = False
-            self.say(text, 8)
-
-        threading.Thread(target=work).start()
-
     def say(self, text, seconds=3):
         self.message = text
         if self.timer:
@@ -1718,7 +1982,7 @@ class Window(Gtk.Window):
                 Credit(self)
         elif plain in views:
             self.set_view(views[plain])
-        elif plain in ("Return", "KP_Enter", "e"):
+        elif plain in ("Return", "KP_Enter"):
             self.set_view(self.back if self.view == "single" else "single")
         elif plain == "z":
             if self.view not in ("single", "film"):
@@ -1744,8 +2008,8 @@ class Window(Gtk.Window):
             self.settings["panel"] = not self.settings["panel"]
             self.follow = True
             self.remember()
-        elif plain == "p":
-            self.picks()
+        elif plain == "e":
+            Export(self)
         elif plain == "o":
             self.choose()
         elif plain == "F11":
