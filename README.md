@@ -4,6 +4,18 @@ A small, dark, keyboard-driven photo importer and culler for Linux. Import a
 camera card into monthly folders, give each photo 1-5 stars or reject it, then
 export the best ones at the right size for sharing.
 
+## Hello!
+
+Thanks for checking out my first public app! Like for many people, AI is opening
+some doors for me in terms of the things I want to make.
+
+I'm just as lazy with editing photos as I am with writing code, and I'm pretty
+content with low quality JPEGs straight out of my camera. I want to quickly cull,
+rate, edit and share photos with family and friends, without having to spend much
+time at my PC. Hopefully this app helps others do the same.
+
+Feel free to use it or modify it to suit your needs. Cheers, and happy holidays!
+
 > **AI-generated software.** The code, tests and documentation here were written
 > by Claude, Anthropic's AI model, at the owner's direction. It is in the public
 > domain and free for anyone to use, change, share or sell, with no conditions.
