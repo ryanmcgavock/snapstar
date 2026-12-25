@@ -27,7 +27,7 @@ from PIL.ExifTags import IFD
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 warnings.simplefilter("ignore", Image.DecompressionBombWarning)
 
@@ -472,6 +472,7 @@ class Window(Gtk.Window):
             widget = add(Gtk.Button(), tip, end)
             widget.add(labelled(icon, text))
             widget.connect("clicked", lambda _: self.act(action))
+            return widget
 
         def menu(tip, entries):
             popup = Gtk.Menu()
@@ -498,7 +499,10 @@ class Window(Gtk.Window):
         def press(key):
             return lambda: self.press(key, key)
 
-        button("open", "Open", "Open another folder (O)", self.choose)
+        self.open_button = button("open", " ", "", self.choose)
+        name = self.open_button.get_child().get_children()[1]
+        name.set_ellipsize(Pango.EllipsizeMode.END)
+        name.set_max_width_chars(28)
         keys = {"grid": "G", "single": "Enter", "film": "F", "pair": "C", "quad": "V"}
         self.view_menu = menu("Change the view", [
             (view, text, keys[view], lambda view=view: self.set_view(view)) for view, text in VIEWS.items()
@@ -533,6 +537,8 @@ class Window(Gtk.Window):
             picture.name = icon
             picture.queue_draw()
             label.set_text(f"{text} ▾")
+        self.open_button.get_child().get_children()[1].set_text(self.folder.name or "/")
+        self.open_button.set_tooltip_text(f"{self.folder}\nOpen another folder (O)")
         self.bar.set_visible(self.info)
         self.area.queue_draw()
 
