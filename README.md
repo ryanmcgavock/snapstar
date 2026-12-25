@@ -7,6 +7,9 @@ cropper and exporter for Linux. Import a camera card into monthly folders, give
 each photo 1-5 stars or reject it, then export the best ones at the right size
 for sharing.
 
+Better yet: Too lazy even to press the keys? Have an agent do it with the
+[MCP](#ai-apps)!
+
 Taglines that didn't survive the cull:
 
 - *For photographers who peaked at the shutter button.*
@@ -203,8 +206,8 @@ rating later, its copy stays until you delete it.
 
 ## AI apps
 
-Too lazy even to press the keys? `snapstar --mcp` is a small
-[MCP](https://modelcontextprotocol.io) server, so an AI app can do it for you.
+`snapstar --mcp` is a small [MCP](https://modelcontextprotocol.io) server, so an
+AI app can press the keys for you.
 In Claude Code:
 
 ```sh
