@@ -3,8 +3,11 @@
 
 Ratings are saved in FILE.EXT.xmp sidecars, the layout darktable uses.
 Photos themselves are never modified, moved or deleted.
+
+AI-generated software, released into the public domain (see LICENSE).
 """
 import hashlib
+import io
 import math
 import os
 import re
@@ -20,6 +23,7 @@ from pathlib import Path
 import cairo
 import gi
 from PIL import Image, ImageOps
+from PIL.ExifTags import IFD
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
@@ -32,6 +36,7 @@ REJECT = -1
 PICK = 3  # this many stars or more counts as a pick
 UPLOAD = "upload"
 THUMB = 512
+TINY = 160  # the preview cameras embed in each JPEG
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "snapstar"
 
 # ---------------------------------------------------------------- ratings
@@ -159,10 +164,26 @@ def decode(path, size=None):
         return im
 
 
-def thumbnail(path):
+def embedded(path):
+    """The camera's own tiny preview: poor quality, but some 50 times faster to read."""
+    with Image.open(path) as im:
+        exif, (w, h) = im.getexif(), im.size
+        where, data = exif.get_ifd(IFD.IFD1), im.info["exif"][6:]
+    start = where[0x0201]
+    tiny = Image.open(io.BytesIO(data[start:start + where[0x0202]])).convert("RGB")
+    tiny = ImageOps.fit(tiny, (TINY, round(TINY * h / w)))  # trims the black bars
+    tiny.getexif()[0x0112] = exif.get(0x0112, 1)
+    return ImageOps.exif_transpose(tiny)
+
+
+def cache_file(path):
     st = path.stat()
     name = hashlib.sha1(f"{path}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()
-    cached = CACHE / name[:2] / (name + ".jpg")
+    return CACHE / name[:2] / (name + ".jpg")
+
+
+def thumbnail(path):
+    cached = cache_file(path)
     try:
         return decode(cached)
     except OSError:
@@ -185,19 +206,33 @@ def to_surface(im):
 
 
 class Loader:
-    """Decodes images in the background, always working on the newest request first."""
+    """Decodes images in the background.
+
+    Order: tiny previews for the whole folder, then whatever is on screen, then
+    thumbnails for the rest of the folder into the disk cache.
+    """
 
     def __init__(self, on_ready, budget=400_000_000, workers=3):
         self.on_ready, self.budget = on_ready, budget
-        self.cache, self.used = OrderedDict(), 0
+        self.cache, self.used, self.tiny = OrderedDict(), 0, {}
         self.queue, self.busy, self.wanted = [], set(), set()
+        self.previews, self.warm, self.warming = [], [], False
         self.cond = threading.Condition()
         for _ in range(workers):
             threading.Thread(target=self._work, daemon=True).start()
 
+    def open(self, paths):
+        """Start preparing a whole folder, forgetting the previous one."""
+        with self.cond:
+            self.tiny = {}
+            self.previews, self.warm = paths[::-1], paths[::-1]
+            self.cond.notify_all()
+
     def get(self, key):
         """The surface, None if not loaded yet, or False if it can't be read."""
         with self.cond:
+            if key[1] == TINY:
+                return self.tiny.get(key[0])
             if key in self.cache:
                 self.cache.move_to_end(key)
                 return self.cache[key]
@@ -209,28 +244,54 @@ class Loader:
             self.queue = [k for k in keys if k not in self.cache and k not in self.busy]
             self.cond.notify_all()
 
+    def _next(self):
+        if self.previews:
+            return self.previews.pop(), TINY
+        if self.queue:
+            return self.queue.pop(0)
+        if self.warm and not self.warming:  # one at a time, so the screen comes first
+            self.warming = True
+            return self.warm.pop(), "warm"
+
     def _work(self):
         while True:
             with self.cond:
-                while not self.queue:
+                while not (key := self._next()):
                     self.cond.wait()
-                key = self.queue.pop(0)
                 self.busy.add(key)
+                tiny = self.tiny
             path, size = key
+            surface = False
             try:
-                surface = to_surface(thumbnail(path) if size == THUMB else decode(path, size))
-            except Exception:  # Pillow raises many types on damaged files
-                surface = False
+                if size == "warm":
+                    if not cache_file(path).exists():
+                        thumbnail(path)
+                elif size == TINY:
+                    surface = to_surface(embedded(path))
+                else:
+                    surface = to_surface(thumbnail(path) if size == THUMB else decode(path, size))
+            except Exception:  # Pillow raises many types on damaged or preview-less files
+                pass
             with self.cond:
                 self.busy.discard(key)
-                self.cache[key] = surface
-                self.used += self._bytes(surface)
-                for old in list(self.cache):
-                    if self.used <= self.budget:
-                        break
-                    if old not in self.wanted:
-                        self.used -= self._bytes(self.cache.pop(old))
+                if size == "warm":
+                    self.warming = False
+                    self.cond.notify()
+                    continue
+                if size == TINY:
+                    tiny[path] = surface
+                else:
+                    self._store(key, surface)
             GLib.idle_add(self.on_ready)
+
+    def _store(self, key, surface):
+        self.cache[key] = surface
+        self.used += self._bytes(surface)
+        for old in list(self.cache):
+            if self.used <= self.budget:
+                break
+            if old not in self.wanted:
+                self.used -= self._bytes(self.cache.pop(old))
 
     @staticmethod
     def _bytes(surface):
@@ -243,6 +304,21 @@ BG, PANEL = (0.07,) * 3, (0.10,) * 3
 DIM, TEXT, STAR = (0.42,) * 3, (0.72,) * 3, (0.88, 0.70, 0.30)
 RED = (0.80, 0.30, 0.28)
 BAR, STRIP, GAP = 26, 112, 6
+CSS = b"""
+.bar { background: #1a1a1a; padding: 2px 4px; }
+.bar button { background: none; border: none; box-shadow: none; text-shadow: none;
+              color: #a8a8a8; font-size: 12px; min-height: 22px; padding: 0 9px; }
+.bar button:hover, .bar button:checked { background: #303030; color: #e6e6e6; }
+.barmenu { background: #1f1f1f; border: 1px solid #333; padding: 4px 0; }
+.barmenu menuitem { color: #c8c8c8; font-size: 12px; padding: 4px 10px; }
+.barmenu menuitem:hover { background: #343434; color: #fff; }
+.barmenu menuitem label:disabled { color: #777; }
+.barmenu separator { background: #333; min-height: 1px; margin: 4px 0; }
+"""
+VIEWS = {"grid": "Grid", "single": "Single photo", "film": "Filmstrip",
+         "pair": "Compare 2", "quad": "Compare 4"}
+SHOWS = {None: "Everything", 5: "5 stars", 4: "4+ stars", 3: "3+ stars", 2: "2+ stars",
+         1: "1+ stars", 0: "Not rated", REJECT: "Rejected"}
 CELLS = [110, 150, 200, 270, 360, 480]
 
 HELP = [
@@ -252,7 +328,7 @@ HELP = [
               ("Home / End", "first / last")]),
     ("View", [("Enter", "single photo / back"), ("G", "grid"), ("+ / -", "grid size"),
               ("F", "filmstrip"), ("C", "compare 2"), ("V", "compare 4"),
-              ("Z", "zoom to 100%, drag to pan"), ("I", "info bar"), ("F11", "full screen")]),
+              ("Z", "zoom to 100%, drag to pan"), ("I", "hide / show the bars"), ("F11", "full screen")]),
     ("Show only", [("Shift + 1 – 5", "that many stars or more"), ("Shift + X", "rejected"),
                    ("N", "not rated yet"), ("Shift + 0", "everything")]),
     ("Finish", [("P", f"copy {PICK}+ star photos to “{UPLOAD}”"), ("O", "open another folder"),
@@ -275,15 +351,18 @@ class Window(Gtk.Window):
         self.set_default_size(1280, 800)
         self.set_icon_name("camera-photo")
         self.area = Gtk.DrawingArea()
-        self.add(self.area)
-        self.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.BUTTON_PRESS_MASK
-                        | Gdk.EventMask.BUTTON1_MOTION_MASK)
+        self.area.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK
+                             | Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON1_MOTION_MASK)
+        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        layout.pack_start(self.toolbar(), False, False, 0)
+        layout.pack_start(self.area, True, True, 0)
+        self.add(layout)
         self.area.connect("draw", lambda w, cr: self.paint(
             cr, w.get_allocated_width(), w.get_allocated_height()))
         self.connect("key-press-event", self.on_key)
-        self.connect("button-press-event", self.on_button)
-        self.connect("motion-notify-event", self.on_motion)
-        self.connect("scroll-event", self.on_scroll)
+        self.area.connect("button-press-event", self.on_button)
+        self.area.connect("motion-notify-event", self.on_motion)
+        self.area.connect("scroll-event", self.on_scroll)
         self.connect("destroy", Gtk.main_quit)
 
         self.loader = Loader(self.area.queue_draw)
@@ -295,9 +374,88 @@ class Window(Gtk.Window):
         self.message, self.timer = "", 0
         self.copying = False
         self.size = (1280, 800)
-        self.hits = []
-        self.drag = None
+        self.hits, self.stars = [], []
+        self.drag, self.wheel = None, 0
         self.open(folder)
+
+    # ---- toolbar
+
+    def toolbar(self):
+        style = Gtk.CssProvider()
+        style.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            self.get_screen(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.bar = Gtk.Box(spacing=2)
+        self.bar.get_style_context().add_class("bar")
+
+        def add(widget, tip, end=False):
+            widget.set_can_focus(False)  # the keyboard always belongs to the photos
+            widget.set_tooltip_text(tip)
+            (self.bar.pack_end if end else self.bar.pack_start)(widget, False, False, 0)
+            return widget
+
+        def button(label, tip, action, end=False):
+            widget = add(Gtk.Button(label=label), tip, end)
+            widget.connect("clicked", lambda _: self.act(action))
+
+        def menu(tip, entries):
+            popup = Gtk.Menu()
+            popup.get_style_context().add_class("barmenu")
+            for entry in entries:
+                item = Gtk.SeparatorMenuItem()
+                if entry:
+                    text, key, action = entry
+                    item = Gtk.MenuItem()
+                    row = Gtk.Box(spacing=30)
+                    row.pack_start(Gtk.Label(label=text), False, False, 0)
+                    hint = Gtk.Label(label=key)
+                    hint.set_sensitive(False)
+                    row.pack_end(hint, False, False, 0)
+                    item.add(row)
+                    item.connect("activate", lambda _, action=action: self.act(action))
+                popup.append(item)
+            popup.show_all()
+            widget = add(Gtk.MenuButton(label=""), tip)
+            widget.set_popup(popup)
+            return widget
+
+        def press(key):
+            return lambda: self.press(key, key)
+
+        button("Open", "Open another folder (O)", self.choose)
+        keys = {"grid": "G", "single": "Enter", "film": "F", "pair": "C", "quad": "V"}
+        self.view_menu = menu("Change the view", [
+            (text, keys[view], lambda view=view: self.set_view(view)) for view, text in VIEWS.items()
+        ] + [
+            None, ("Zoom to 100%", "Z", press("z")), ("Full screen", "F11", press("F11")),
+            ("Hide the bars", "I", press("i")), None, ("Auto-advance on / off", "A", press("a")),
+        ])
+        keys = {None: "Shift+0", 0: "N", REJECT: "Shift+X"}
+        self.show_menu = menu("Choose which photos to show", [
+            (text, keys.get(value, f"Shift+{value}"), lambda value=value: self.set_filter(value))
+            for value, text in SHOWS.items()])
+        button("−", "Smaller grid (-)", lambda: self.resize_grid(-1))
+        button("+", "Larger grid (+)", lambda: self.resize_grid(1))
+        button("Keys", "Show the keys (?)", press("question"), end=True)
+        button("Copy picks", f"Copy {PICK}+ star photos to “{UPLOAD}” (P)", self.picks, end=True)
+        button("Undo", "Undo the last rating (U)", self.undo_last, end=True)
+        return self.bar
+
+    def act(self, action):
+        action()
+        self.refresh()
+
+    def refresh(self):
+        self.view_menu.set_label(f"View: {VIEWS[self.view]} ▾")
+        self.show_menu.set_label(f"Show: {SHOWS[self.filter]} ▾")
+        self.bar.set_visible(self.info)
+        self.area.queue_draw()
+
+    def resize_grid(self, step):
+        if self.view != "grid":
+            self.set_view("grid")
+        self.cell = max(0, min(len(CELLS) - 1, self.cell + step))
+        self.follow = True
 
     # ---- photos
 
@@ -314,7 +472,8 @@ class Window(Gtk.Window):
         self.shown, self.filter, self.cur, self.undo = photos[:], None, 0, []
         self.scroll, self.follow, self.zoom = 0, True, False
         self.set_title(f"{folder.name} – snapstar")
-        self.area.queue_draw()
+        self.loader.open([p.path for p in photos])
+        self.refresh()
 
     def current(self):
         return self.shown[self.cur] if self.shown else None
@@ -378,12 +537,13 @@ class Window(Gtk.Window):
             return self.say(f"No photos with {PICK} or more stars yet")
         dest = self.folder / UPLOAD
         self.copying = True
-        self.say(f"Copying picks to {dest} …", 0)
+        where = f"{self.folder.name}/{UPLOAD}"
+        self.say(f"Copying picks to {where} …", 0)
 
         def work():
             try:
                 copied, present, stale = copy_picks(jobs, dest)
-                text = f"{copied} copied to {dest}"
+                text = f"{copied} copied to {where}"
                 if present:
                     text += f", {present} already there"
                 if stale:
@@ -443,10 +603,10 @@ class Window(Gtk.Window):
                 self.undo_last()
             else:
                 return False
-            self.area.queue_draw()
+            self.refresh()
             return True
         handled = self.press(plain, typed, shift)
-        self.area.queue_draw()
+        self.refresh()
         return handled
 
     def press(self, plain, typed="", shift=False):
@@ -487,14 +647,14 @@ class Window(Gtk.Window):
                 self.set_view("single")
             self.zoom, self.center = not self.zoom, [0.5, 0.5]
         elif typed in ("plus", "equal", "KP_Add", "minus", "KP_Subtract"):
-            step = -1 if typed in ("minus", "KP_Subtract") else 1
-            self.cell = max(0, min(len(CELLS) - 1, self.cell + step))
-            self.follow = True
+            self.resize_grid(-1 if typed in ("minus", "KP_Subtract") else 1)
         elif plain == "a":
             self.advance = not self.advance
             self.say("Auto-advance " + ("on" if self.advance else "off"))
         elif plain == "i":
             self.info = not self.info
+            if not self.info:
+                self.say("Press I to bring the bars back")
         elif plain == "p":
             self.picks()
         elif plain == "o":
@@ -517,21 +677,28 @@ class Window(Gtk.Window):
         return True
 
     def on_button(self, _widget, event):
+        def at(boxes):
+            return next((box[4] for box in boxes if box[0] <= event.x < box[0] + box[2]
+                         and box[1] <= event.y < box[1] + box[3]), None)
         if self.help:
             self.help = False
         elif event.button == 1:
-            hit = next((i for x, y, w, h, i in self.hits
-                        if x <= event.x < x + w and y <= event.y < y + h), None)
-            if hit is not None and hit < len(self.shown):
-                same, self.cur = hit == self.cur, hit
-                self.follow = self.view != "grid"
-                if event.type == Gdk.EventType._2BUTTON_PRESS and same:
+            star, hit = at(self.stars), at(self.hits)
+            if star is not None:
+                if event.type == Gdk.EventType.BUTTON_PRESS:
+                    self.rate(0 if self.current() and self.current().rating == star else star)
+            elif hit is not None and hit < len(self.shown):
+                if event.type == Gdk.EventType._2BUTTON_PRESS and hit == self.cur:
                     if self.view in ("single", "film"):
                         self.press("z")
                     else:
                         self.set_view("single")
+                elif event.type == Gdk.EventType.BUTTON_PRESS:
+                    self.cur = hit
+                    self.follow = self.view != "grid"
             self.drag = (event.x, event.y, *self.center)
-        self.area.queue_draw()
+        self.refresh()
+        return True
 
     def on_motion(self, _widget, event):
         surface = self.zoom and self.current() and self.loader.get((self.current().path, None))
@@ -543,15 +710,19 @@ class Window(Gtk.Window):
             self.area.queue_draw()
 
     def on_scroll(self, _widget, event):
-        up = event.direction == Gdk.ScrollDirection.UP
-        if not up and event.direction != Gdk.ScrollDirection.DOWN:
-            return
+        smooth, _dx, dy = event.get_scroll_deltas()
+        if not smooth:
+            dy = {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.DOWN: 1}.get(event.direction, 0)
         if self.view == "grid":
-            self.scroll += (-1 if up else 1) * CELLS[self.cell] // 2
+            self.scroll += round(dy * CELLS[self.cell] * 0.6)
             self.follow = False
-        else:
-            self.move(-1 if up else 1)
+        else:  # touchpads send many small steps: move once they add up to one
+            self.wheel += dy
+            step = int(self.wheel)
+            self.wheel -= step
+            self.move(step)
         self.area.queue_draw()
+        return True
 
     # ---- drawing
 
@@ -568,6 +739,7 @@ class Window(Gtk.Window):
     def paint(self, cr, width, height):
         cr.set_source_rgb(*BG)
         cr.paint()
+        self.stars = []
         if self.info or self.message:
             self.paint_bar(cr, width, height)
         if self.info:
@@ -605,7 +777,9 @@ class Window(Gtk.Window):
             x, y = left + i % columns * step, GAP + i // columns * step - self.scroll
             self.paint_cell(cr, i, x, y, size, size, wants)
         cr.restore()
-        wants += [(p.path, self.box(size, size)) for p in self.shown[last:last + 2 * columns]]
+        page = last - first
+        wants += [(p.path, self.box(size, size)) for p in
+                  self.shown[last:last + page] + self.shown[max(0, first - page):first]]
 
     def paint_compare(self, cr, width, height, wants):
         n, rows = (2, 1) if self.view == "pair" else (4, 2)
@@ -635,7 +809,8 @@ class Window(Gtk.Window):
         wants.append(key)
         surface = self.loader.get(key)
         if surface is None:
-            surface = self.loader.get((photo.path, THUMB))  # blurry beats blank
+            surface = (self.loader.get((photo.path, THUMB))  # blurry beats blank
+                       or self.loader.get((photo.path, TINY)) or None)
         if surface is False:
             return self.text(cr, "Can't read " + photo.path.name, x + w / 2, y + h / 2, DIM, 11, 0.5)
         if surface is None:
@@ -691,12 +866,7 @@ class Window(Gtk.Window):
 
     def paint_rating(self, cr, rating, x, y, r):
         if rating == REJECT:
-            cr.set_source_rgb(*RED)
-            cr.set_line_width(2)
-            for d in (-1, 1):
-                cr.move_to(x - r * 0.8, y - d * r * 0.8)
-                cr.line_to(x + r * 0.8, y + d * r * 0.8)
-            cr.stroke()
+            self.paint_cross(cr, x, y, r, RED)
         elif rating:
             cr.set_source_rgb(*STAR)
             for i in range(rating):
@@ -709,19 +879,40 @@ class Window(Gtk.Window):
         cr.rectangle(0, y, width, BAR)
         cr.fill()
         y += BAR / 2
-        if self.message:
-            return self.text(cr, self.message, 10, y, TEXT, 12)
         photo = self.current()
+        cr.save()
+        cr.rectangle(0, height - BAR, width / 2 - 90, BAR)
+        cr.clip()
+        self.text(cr, self.message or (photo.path.name if photo else ""), 10, y, TEXT, 12)
+        cr.restore()
         if photo:
-            self.text(cr, photo.path.name, 10, y, TEXT, 12)
-            self.paint_rating(cr, photo.rating, width / 2, y, 7)
+            self.paint_controls(cr, photo.rating, width / 2, y)
         parts = []
-        if self.filter is not None:
-            parts.append({REJECT: "rejected", 0: "not rated"}.get(self.filter, f"{self.filter}+ stars"))
         parts.append(f"{sum(p.rating >= PICK for p in self.photos)} picks")
         parts.append(f"{self.cur + 1 if self.shown else 0} / {len(self.shown)}")
-        parts.append("? keys")
         self.text(cr, "   ·   ".join(parts), width - 10, y, DIM, 12, 1)
+
+    @staticmethod
+    def paint_cross(cr, x, y, r, color):
+        cr.set_source_rgb(*color)
+        cr.set_line_width(2)
+        for d in (-1, 1):
+            cr.move_to(x - r * 0.8, y - d * r * 0.8)
+            cr.line_to(x + r * 0.8, y + d * r * 0.8)
+        cr.stroke()
+
+    def paint_controls(self, cr, rating, x, y):
+        """Clickable reject cross and five stars."""
+        w = 24
+        for i, value in enumerate((REJECT, 1, 2, 3, 4, 5)):
+            cx = x + (i - 3) * w
+            self.stars.append((cx - w / 2, y - BAR / 2, w, BAR, value))
+            if value == REJECT:
+                self.paint_cross(cr, cx, y, 5.5, RED if rating == REJECT else (0.34,) * 3)
+            else:
+                cr.set_source_rgb(*(STAR if value <= rating else (0.27,) * 3))
+                star_path(cr, cx, y, 7.5)
+                cr.fill()
 
     def paint_help(self, cr, width, height):
         cr.set_source_rgba(0.04, 0.04, 0.04, 0.93)

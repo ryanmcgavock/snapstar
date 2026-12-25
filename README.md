@@ -3,6 +3,11 @@
 A small, dark, keyboard-driven photo culler for Linux. Open a folder, give each
 photo 1-5 stars or reject it, then copy the best ones into a folder to upload.
 
+> **AI-generated software.** The code, tests and documentation here were written
+> by Claude, Anthropic's AI model, at the owner's direction. It is in the public
+> domain and free for anyone to use, change, share or sell, with no conditions.
+> It comes with no warranty, so try it on copies first if your photos are precious.
+
 ![snapstar's grid view, shown with generated sample images](docs/grid.png)
 
 - One Python file, using GTK 3 and Pillow
@@ -33,6 +38,10 @@ Without a folder, it opens the newest `YYYY-MM` folder in your Pictures folder.
 It shows the JPEG, PNG, WebP and TIFF files directly inside that folder, ordered
 by file date.
 
+Everything works from the keyboard, and most of it with the mouse too: the top
+bar has the views, filters and grid size, and the stars in the bottom bar are
+clickable. Double-click a photo to enlarge it, and again to zoom.
+
 | Key | Action |
 |---|---|
 | `1` - `5` | Stars |
@@ -50,7 +59,7 @@ by file date.
 | `Shift` + `X` / `N` / `Shift` + `0` | Show rejected / not rated / everything |
 | `P` | Copy photos with 3 or more stars to `upload` inside the folder |
 | `O` | Open another folder |
-| `I` / `F11` | Info bar / full screen |
+| `I` / `F11` | Hide or show the bars / full screen |
 | `?` | Show the keys |
 | `Q` | Quit |
 
@@ -66,6 +75,12 @@ are. Rejected photos have a rating of -1.
 darktable reads these files when it imports a folder. For photos already in its
 library, turn on "look for updated XMP files on startup" in its preferences.
 
+## Speed
+
+The small previews that cameras embed in their JPEGs are read first, so the
+whole grid appears almost at once. Sharper thumbnails then replace them, and are
+cached in `~/.cache/snapstar`, which is safe to delete at any time.
+
 ## Test
 
 ```sh
@@ -74,4 +89,4 @@ python3 -m unittest discover tests
 
 ## License
 
-MIT
+Public domain, under [the Unlicense](LICENSE). No permission or credit needed.

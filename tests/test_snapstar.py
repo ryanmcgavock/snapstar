@@ -1,7 +1,9 @@
 """Run with: python3 -m unittest discover tests"""
 import importlib.machinery
 import importlib.util
+import io
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -113,6 +115,24 @@ class Files(TempDir):
         path = self.photo(size=(800, 400), exif=exif)
         self.assertEqual(snapstar.decode(path).size, (400, 800))
         self.assertEqual(snapstar.decode(path, 200).size, (100, 200))
+
+    def test_embedded_preview(self):
+        # Camera layout: a 4:3 preview with black bars around a 3:2 photo stored sideways.
+        tiny, buf = Image.new("RGB", (160, 120)), io.BytesIO()
+        tiny.paste((200, 60, 60), (0, 7, 160, 113))
+        tiny.save(buf, "JPEG")
+        start = 8 + 2 + 12 + 4 + 2 + 24 + 4
+        exif = (b"Exif\0\0II*\0" + struct.pack("<I", 8)
+                + struct.pack("<HHHII", 1, 0x0112, 3, 1, 8) + struct.pack("<I", 26)
+                + struct.pack("<HHHIIHHIII", 2, 0x0201, 4, 1, start, 0x0202, 4, 1, len(buf.getvalue()), 0)
+                + buf.getvalue())
+        im = snapstar.embedded(self.photo(size=(600, 400), exif=exif))
+        self.assertEqual(im.size, (107, 160))
+        self.assertGreater(im.getpixel((2, 80))[0], 120)
+
+    def test_no_embedded_preview(self):
+        with self.assertRaises(Exception):
+            snapstar.embedded(self.photo())
 
 
 if __name__ == "__main__":
