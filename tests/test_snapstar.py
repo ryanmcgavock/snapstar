@@ -6,6 +6,7 @@ import os
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -240,6 +241,80 @@ class Exporting(TempDir):
         self.assertEqual((result, list(files)), ({"exported": 1, "unreadable": 1}, ["a.png.jpg"]))
         with Image.open(files["a.png.jpg"]) as im:
             self.assertEqual((im.format, im.getpixel((5, 5))), ("JPEG", (255, 255, 255)))
+
+
+class Edits(TempDir):
+    def test_turns(self):
+        """Turning in steps, on screen and when exporting, all agree with Pillow."""
+        im = Image.effect_noise((7, 5), 90)
+        for first in range(1, 9):
+            for then in range(1, 9):
+                step = im
+                for turn in (first, then):
+                    step = step.transpose(snapstar.FLIPS[turn]) if turn > 1 else step
+                both = snapstar.turned(first, then)
+                once = im.transpose(snapstar.FLIPS[both]) if both > 1 else im
+                self.assertEqual((step.size, step.tobytes()), (once.size, once.tobytes()))
+            box = (0.1, 0.2, 0.5, 0.9)
+            there = snapstar.turn_box(box, first)
+            for a, b in zip(snapstar.turn_box(there, first, back=True), box):
+                self.assertAlmostEqual(a, b)
+
+    def test_sidecar(self):
+        for start in (None, DARKTABLE):
+            photo = self.photo()
+            if start:
+                snapstar.sidecar(photo).write_text(start)
+            snapstar.write_field(photo, "turn", 1)
+            self.assertEqual(snapstar.sidecar(photo).exists(), bool(start))
+            for turn, crop in ((6, None), (6, (0.1, 0.2, 0.75, 1.0)), (1, (0.0, 0.0, 0.5, 0.5)), (1, None)):
+                snapstar.write_field(photo, "turn", turn)
+                snapstar.write_field(photo, "crop", crop)
+                now = snapstar.Photo(photo)
+                self.assertEqual((now.turn, now.crop, now.edited()), (turn, crop, (turn, crop) != (1, None)))
+            self.assertNotIn("snapstar:", snapstar.sidecar(photo).read_text())
+            if start:
+                self.assertEqual(ET.canonicalize(snapstar.sidecar(photo).read_text(), strip_text=True),
+                                 ET.canonicalize(start, strip_text=True))
+
+    def test_nonsense_is_ignored(self):
+        for text in ('snapstar:Turn="9" snapstar:Crop="1 2"', 'snapstar:Turn="66" snapstar:Crop="0.5 0 0.4 1"',
+                     'snapstar:Turn="" snapstar:Crop="0..1 0 1 1"'):
+            self.assertEqual((snapstar.turn_in(text), snapstar.crop_in(text)), (1, None))
+
+    def test_export(self):
+        path = self.dir / "a.png"
+        im = Image.new("RGB", (400, 200), "blue")
+        im.paste("red", (0, 0, 200, 100))  # red in the top left quarter
+        im.save(path)
+        photo = snapstar.Photo(path)
+        photo.crop, photo.turn = (0, 0, 0.75, 1), 6  # keep the left three quarters, then turn right
+        for settings, size in (({"export_edge": 5000}, (200, 300)), ({"export_edge": 150}, (100, 150))):
+            data, made = snapstar.Exporter(snapstar.DEFAULTS | {"export": "custom"} | settings).render(photo)
+            with Image.open(io.BytesIO(data)) as out:
+                w, h = out.size
+                self.assertEqual((out.size, made), (size, size))
+                self.assertGreater(out.getpixel((w - 9, 9))[0], 200)  # red is now top right
+                for corner in ((9, 9), (9, h - 9), (w - 9, h - 9)):
+                    self.assertGreater(out.getpixel(corner)[2], 200)
+
+    def test_export_again_after_an_edit(self):
+        path = self.dir / "a.jpg"
+        Image.effect_noise((60, 40), 60).save(path)
+        os.utime(path, (1e9, 1e9))
+        photo, dest = snapstar.Photo(path), self.dir / "out"
+        exporter = snapstar.Exporter(snapstar.DEFAULTS | {"export": "web"})
+        self.assertEqual([exporter.export(photo, dest) for _ in range(2)], ["exported", "present"])
+        time.sleep(0.02)
+        snapstar.write_field(path, "turn", 6)
+        photo.turn = 6
+        self.assertEqual([exporter.export(photo, dest) for _ in range(2)], ["updated", "present"])
+        with Image.open(dest / "a.jpg") as im:
+            self.assertEqual(im.size, (40, 60))
+        (dest / "a.jpg").write_bytes(b"changed by hand")
+        time.sleep(0.02)
+        snapstar.write_field(path, "turn", 3)
+        self.assertEqual(exporter.export(photo, dest), "present")
 
 
 class Metadata(TempDir):

@@ -15,6 +15,7 @@ export the best ones at the right size for sharing.
 - Imports from a card or folder, checks every copy and skips what it already has
 - Grid, single photo, filmstrip, compare 2 and compare 4
 - Select several photos and rate, reject or tag them in one step
+- Rotates and mirrors in batches, and crops, without touching the originals
 - Exports resized copies for Google Photos, web pages, email or Instagram
 - Filters by rating, tag, camera, lens, black & white or file type
 - Never modifies, moves or deletes a photo
@@ -58,6 +59,9 @@ clickable. Double-click a photo to enlarge it, and again to zoom.
 | `T` | Add or remove tags |
 | `Shift` + `T` | Add the last tags again |
 | `D` | Edit creator and copyright |
+| `R` / `Shift` + `R` | Rotate right / left |
+| `H` / `Shift` + `H` | Mirror / flip upside down |
+| `K` | Crop |
 | `S`, or `Ctrl` + click | Add a photo to the selection, or take it out |
 | `Shift` + arrows, or `Shift` + click | Select a range |
 | `Ctrl` + arrows | Move without losing the selection |
@@ -99,8 +103,8 @@ shown in the grid.
 
 ## Several photos at once
 
-Select photos in the grid or a compare view, then rate, reject, tag or credit
-them as you would a single one. Right-click works too. Undo takes back the whole
+Select photos in the grid or a compare view, then rate, reject, tag, credit,
+rotate or mirror them as you would a single one. Right-click works too. Undo takes back the whole
 step. In the single photo and filmstrip views, changes only ever apply to the
 photo you are looking at.
 
@@ -109,6 +113,18 @@ photo you are looking at.
 Press `T`, type one or more tags with commas between them, then `Enter`. Tags
 already used in the folder can be ticked with the mouse. The Filter menu can show
 one tag, or photos with no tags.
+
+## Rotate, mirror and crop
+
+These are saved in the `.xmp` file and applied when showing and exporting a
+photo, so the photo itself never changes and "Back to the original" always works.
+
+Press `K` to crop the current photo. Drag the edges or corners, drag inside to
+move the box, or drag outside it to draw a new one. `A` or right-click picks a shape such as
+square or 4:5. `Enter` or a double-click saves, and `Esc` cancels.
+
+Other programs, including darktable, don't see these edits, except in exported
+copies. snapstar doesn't show edits made in darktable either.
 
 ## Export
 
@@ -128,8 +144,10 @@ You can leave out the location, or all camera details. Creator and copyright are
 written into the copies unless you remove everything. Photos are never enlarged.
 
 Copies go in `export` inside the photo folder, in a folder for each preset.
-Files already there are left as they are, so you can export again after picking
-more photos. If you lower a rating later, its copy stays until you delete it.
+You can export again after picking more photos: copies already there are kept,
+and made again only if you have since rotated, cropped or otherwise changed the
+photo in snapstar. Copies you edited yourself are never replaced. If you lower a
+rating later, its copy stays until you delete it.
 
 ## Ratings, tags and darktable
 

@@ -186,15 +186,82 @@ def with_tags(text, tags):
     return with_list(text, "tags", tags)
 
 
+# Rotation and crop are snapstar's own, so they can't be mistaken for another program's edits.
+EDIT_NS = 'xmlns:snapstar="https://github.com/ryanmcgavock/snapstar/ns"'
+WHOLE = (0, 0, 1, 1)
+# How each EXIF orientation moves a point: x' = xx * x + xy * y, y' = yx * x + yy * y,
+# listed as (xx, yx, xy, yy) and measured from the middle of the photo.
+TURNS = {1: (1, 0, 0, 1), 2: (-1, 0, 0, 1), 3: (-1, 0, 0, -1), 4: (1, 0, 0, -1),
+         5: (0, 1, 1, 0), 6: (0, 1, -1, 0), 7: (0, -1, -1, 0), 8: (0, -1, 1, 0)}
+RIGHT, LEFT, MIRROR, FLIP = 6, 8, 2, 4
+
+
+def turned(turn, by):
+    """The orientation that equals one turn followed by another."""
+    (a, b, c, d), (e, f, g, h) = TURNS[by], TURNS[turn]
+    both = a * e + c * f, b * e + d * f, a * g + c * h, b * g + d * h
+    return next(turn for turn, matrix in TURNS.items() if matrix == both)
+
+
+def turn_box(box, turn, back=False):
+    """Where a box (left, top, right, bottom, as fractions) ends up when the photo is turned."""
+    xx, yx, xy, yy = TURNS[turn]
+    if back:
+        yx, xy = xy, yx
+    xs, ys = zip(*((xx * (x - 0.5) + xy * (y - 0.5) + 0.5, yx * (x - 0.5) + yy * (y - 0.5) + 0.5)
+                   for x, y in (box[:2], box[2:])))
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def edit_in(text, name):
+    found = re.search(rf"""snapstar:{name}(?:\s*=\s*["']|>)([\d. ]+)""", text)
+    return found[1] if found else ""
+
+
+def turn_in(text):
+    value = edit_in(text, "Turn")
+    return int(value) if value in tuple("12345678") else 1
+
+
+def crop_in(text):
+    """The part to keep, as fractions of the photo before it is turned, or None for all of it."""
+    try:
+        left, top, right, bottom = map(float, edit_in(text, "Crop").split())
+    except ValueError:
+        return None
+    return (left, top, right, bottom) if 0 <= left < right <= 1 and 0 <= top < bottom <= 1 else None
+
+
+def with_edit(text, name, value):
+    """Return sidecar text with its Turn or Crop changed, or removed if the value is empty."""
+    text = re.sub(rf"""\s+snapstar:{name}\s*=\s*(["'])[^"']*\1|\s*<snapstar:{name}>[^<]*</snapstar:{name}>""", "", text)
+    if value:
+        ns = "" if "xmlns:snapstar=" in text else " " + EDIT_NS
+        text, n = re.subn(r"<rdf:Description\b", rf'\g<0>{ns} snapstar:{name}="{value}"', text, count=1)
+        if not n:
+            raise ValueError("sidecar has no rdf:Description")
+    elif not re.search(r"snapstar:(Turn|Crop)", text):
+        text = text.replace(" " + EDIT_NS, "")
+    ET.fromstring(text.encode("utf-8"))
+    return text
+
+
 def write_field(photo, field, value):
-    """Save a photo's rating, tags, creator or copyright."""
+    """Save a photo's rating, tags, creator, copyright, turn or crop."""
     if field == "rating":
         return write_rating(photo, value)
     path = sidecar(photo)
-    if not path.exists() and not value:
+    if not path.exists() and (not value or (field, value) == ("turn", 1)):
         return
     text = path.read_text(encoding="utf-8") if path.exists() else NEW_SIDECAR.format(0)
-    text = with_tags(text, value) if field == "tags" else with_list(text, field, [value] if value else [])
+    if field == "tags":
+        text = with_tags(text, value)
+    elif field == "turn":
+        text = with_edit(text, "Turn", "" if value == 1 else value)
+    elif field == "crop":
+        text = with_edit(text, "Crop", " ".join(f"{edge:.5f}" for edge in value or ()))
+    else:
+        text = with_list(text, field, [value] if value else [])
     write_atomic(path, text.encode("utf-8"))
 
 
@@ -231,12 +298,22 @@ def import_sidecar(settings):
 
 
 class Photo:
-    __slots__ = ("path", "rating", "tags", "creator", "copyright")
+    __slots__ = ("path", "rating", "tags", "creator", "copyright", "turn", "crop")
 
     def __init__(self, path):
         text = read_sidecar(path)
         self.path, self.rating, self.tags = path, rating_in(text), list_in(text, "tags")
         self.creator, self.copyright = (", ".join(list_in(text, f)) for f in ("creator", "copyright"))
+        self.turn, self.crop = turn_in(text), crop_in(text)
+
+    def edited(self):
+        return self.turn != 1 or self.crop is not None
+
+    def outline(self, w, h):
+        """The size a w x h photo has once cropped and turned."""
+        left, top, right, bottom = self.crop or WHOLE
+        w, h = (right - left) * w, (bottom - top) * h
+        return (h, w) if self.turn > 4 else (w, h)
 
 
 def scan(folder):
@@ -480,6 +557,10 @@ DETAILS = {"all": "Keep camera details and location", "no-location": "Keep camer
            "none": "Remove everything"}
 
 
+FLIPS = {2: Image.FLIP_LEFT_RIGHT, 3: Image.ROTATE_180, 4: Image.FLIP_TOP_BOTTOM, 5: Image.TRANSPOSE,
+         6: Image.ROTATE_270, 7: Image.TRANSVERSE, 8: Image.ROTATE_90}
+
+
 class Exporter:
     """Makes copies for sharing. The settings decide their size, quality and details."""
 
@@ -507,24 +588,32 @@ class Exporter:
         """(JPEG data, size), or (None, size) when the original file is the best copy."""
         with Image.open(photo.path) as im:
             w, h = im.size
-            turned = im.getexif().get(0x0112, 1) in (5, 6, 7, 8)
-            size = self.fit(*((h, w) if turned else (w, h)))
+            sideways = im.getexif().get(0x0112, 1) > 4
+            w, h = (h, w) if sideways else (w, h)
             if self.preset == "original":
-                return None, size
+                return None, (w, h)
+            region = [max(1, round(side)) for side in photo.outline(w, h)]
+            size = self.fit(*region)
             icc, jpeg = im.info.get("icc_profile"), im.format in ("JPEG", "MPO")
-            im.draft("RGB", size[::-1] if turned else size)
+            scale = max(size[0] / region[0], size[1] / region[1])
+            need = math.ceil(w * scale), math.ceil(h * scale)  # the whole photo, before cropping
+            im.draft("RGB", need[::-1] if sideways else need)
             im = ImageOps.exif_transpose(im)
             if im.mode in ("RGBA", "LA", "P"):  # JPEG has no transparency
                 im = im.convert("RGBA")
                 im = Image.alpha_composite(Image.new("RGBA", im.size, "white"), im)
             im = im.convert("RGB")
             exif = self.exif(photo, im.getexif() if self.details != "none" else None, size)
+        if photo.crop:
+            im = im.crop([round(edge * side) for edge, side in zip(photo.crop, im.size * 2)])
+        if photo.turn != 1:
+            im = im.transpose(FLIPS[photo.turn])
         if im.size != size:
             im = im.resize(size, Image.LANCZOS)
         out = io.BytesIO()
         im.save(out, "JPEG", quality=self.quality, optimize=True, progressive=True,
                 exif=exif if len(exif) else b"", icc_profile=icc)
-        if jpeg and self.details == "all" and size == ((h, w) if turned else (w, h)) \
+        if jpeg and self.details == "all" and not photo.edited() and size == (w, h) \
                 and out.tell() >= photo.path.stat().st_size:
             return None, size
         return out.getvalue(), size
@@ -551,9 +640,10 @@ class Exporter:
         return exif
 
     def export(self, photo, dest):
-        """Write one copy into dest. Returns "exported" or "present"."""
+        """Write one copy into dest. Returns "exported", "updated" or "present"."""
         target = dest / self.name(photo.path)
-        if target.exists():
+        there = target.exists()
+        if there and not self.outdated(photo, target):
             return "present"
         data, _ = self.render(photo)
         dest.mkdir(parents=True, exist_ok=True)
@@ -568,7 +658,16 @@ class Exporter:
             os.replace(part, target)
         finally:
             part.unlink(missing_ok=True)
-        return "exported"
+        return "updated" if there else "exported"
+
+    def outdated(self, photo, target):
+        """Whether a copy made here is older than the photo's crop, rotation or credit."""
+        try:
+            copy, saved = target.stat(), sidecar(photo.path).stat()
+        except OSError:
+            return False
+        untouched = abs(copy.st_mtime - photo.path.stat().st_mtime) < 2.5  # not edited by hand since
+        return self.preset != "original" and untouched and saved.st_mtime_ns > copy.st_ctime_ns
 
     def run(self, photos, dest, progress=lambda done: None, cancel=threading.Event()):
         """Export all photos, a few at a time. Returns how many ended up in each state."""
@@ -790,11 +889,15 @@ SHOWS = {None: "Everything", 5: "5 stars", 4: "4+ stars", 3: "3+ stars", 2: "2+ 
          1: "1+ stars", 0: "Not rated", REJECT: "Rejected"}
 CELLS = [110, 150, 200, 270, 360, 480]
 
+SHAPES = [("Any shape", 0), ("Same as the photo", "same"), ("Square", 1), ("4:5", 4 / 5), ("5:4", 5 / 4),
+          ("2:3", 2 / 3), ("3:2", 3 / 2), ("9:16", 9 / 16), ("16:9", 16 / 9)]
 HELP = [
     ("Rate", [("1 – 5", "stars"), ("X", "reject"), ("0", "clear rating"),
               ("U", "undo"), ("A", "auto-advance on / off")]),
     ("Tag", [("T", "add or remove tags"), ("Shift + T", "add the last tags again"),
              ("D", "creator and copyright")]),
+    ("Edit", [("R  /  Shift + R", "rotate right / left"), ("H  /  Shift + H", "mirror / flip"),
+              ("K", "crop")]),
     ("Select several", [("Shift + arrows", "a range"), ("S", "add or remove this photo"),
                         ("Ctrl + arrows", "move without losing it"), ("Ctrl + A", "everything shown"),
                         ("Esc", "select nothing")]),
@@ -852,6 +955,15 @@ ICONS = {
     "details": [("box", 1.5, 2.5, 13, 11), ("line", 10, 2.5, 10, 13.5), ("line", 12, 6, 12.6, 6),
                 ("line", 12, 9, 12.6, 9)],
     "tag": [("line", 2, 8, 2, 2, 8, 2, 14, 8, 8, 14, 2, 8), ("dot", 5.2, 5.2, 1.1)],
+    "right": [("line", 13, 6.2, 11, 4, 8.5, 3, 6.1, 3.2, 3.9, 4.9, 3, 7.5, 3.2, 9.9, 4.9, 12.1, 7.5, 13, 10, 12.7, 12.2, 10.9),
+              ("line", 13.3, 2.6, 13.3, 6.5, 9.4, 6.5)],
+    "left": [("line", 3, 6.2, 5, 4, 7.5, 3, 9.9, 3.2, 12.1, 4.9, 13, 7.5, 12.8, 9.9, 11.1, 12.1, 8.5, 13, 6, 12.7, 3.8, 10.9),
+             ("line", 2.7, 2.6, 2.7, 6.5, 6.6, 6.5)],
+    "mirror": [("line", 8, 2, 8, 14), ("line", 6, 4.5, 1.5, 12, 6, 12, 6, 4.5),
+               ("line", 10, 4.5, 14.5, 12, 10, 12, 10, 4.5)],
+    "flip": [("line", 2, 8, 14, 8), ("line", 4.5, 6, 12, 1.5, 12, 6, 4.5, 6),
+             ("line", 4.5, 10, 12, 14.5, 12, 10, 4.5, 10)],
+    "crop": [("line", 4.5, 1.5, 4.5, 11.5, 14.5, 11.5), ("line", 1.5, 4.5, 11.5, 4.5, 11.5, 14.5)],
     "options": [("line", 2, 5, 7, 5), ("ring", 9, 5, 2), ("line", 11, 5, 14, 5),
                 ("line", 2, 11, 3.5, 11), ("ring", 5.5, 11, 2), ("line", 7.5, 11, 14, 11)],
     "keys": [("box", 1, 3.5, 14, 9), ("dot", 4.5, 6.7, 0.9), ("dot", 8, 6.7, 0.9), ("dot", 11.5, 6.7, 0.9),
@@ -1305,6 +1417,9 @@ class Export(Dialog):
             if before:
                 about = "" if exporter.preset == "original" else "about "
                 text = f"{total / 1e6:.0f} MB of photos, {about}{total * after / before / 1e6:.0f} MB exported\n{example}"
+                edited = sum(photo.edited() for photo in photos)
+                if exporter.preset == "original" and edited:
+                    text += f"\nOriginals leave out your rotation and crop ({count(edited)})."
             GLib.idle_add(lambda: cancel.is_set() or self.summary.set_text(text) and None)
 
         def begin():
@@ -1346,7 +1461,7 @@ class Export(Dialog):
                         for p in dest.iterdir()) if dest.is_dir() else 0
             parts = [f"{count(result['exported'])} exported"]
             parts += [f"{result[k]} {text}" for k, text in (
-                ("present", "already there"), ("unreadable", "could not be read"), ("stopped", "not done")) if result[k]]
+                ("updated", "updated"), ("present", "already there"), ("unreadable", "could not be read"), ("stopped", "not done")) if result[k]]
             text = f"Export stopped: {problem}" if problem else ", ".join(parts)
             if extra and not problem:
                 text += f"\n{count(extra)} from earlier exports also in that folder"
@@ -1505,6 +1620,8 @@ class Window(Gtk.Window):
         self.size = (1280, 800)
         self.hits, self.stars = [], []
         self.drag, self.wheel = None, 0
+        self.cropping = self.grab = None  # the crop being drawn, and what the mouse is dragging
+        self.crop_area, self.shape, self.before_crop = (0, 0, 1, 1), 0, "grid"
         self.open(folder or default_folder(self.settings))
 
     # ---- toolbar
@@ -1529,9 +1646,9 @@ class Window(Gtk.Window):
             widget.connect("clicked", lambda _: self.act(action))
             return widget
 
-        def menu(tip, entries):
-            widget = add(Gtk.MenuButton(), tip)
-            widget.add(self.labelled("all", " "))
+        def menu(tip, entries, icon="all", text=" ", end=False):
+            widget = add(Gtk.MenuButton(), tip, end)
+            widget.add(self.labelled(icon, text))
             widget.set_popup(self.make_menu(entries))
             return widget
 
@@ -1562,9 +1679,10 @@ class Window(Gtk.Window):
         button("options", "Options", "Where and how to import (Ctrl+,)", lambda: Options(self, self), end=True)
         self.tag_button = button("tag", "Tags", "Add or remove tags (T)", lambda: self.tagger.open(), end=True)
         self.tagger = Tagger(self, self.tag_button)
+        menu("Rotate, mirror or crop", self.edits(), "crop", "Edit", end=True)
         button("details", "Details", "Show or hide photo details (M)", press("m"), end=True)
         button("export", "Export", "Make copies for sharing (E)", lambda: Export(self), end=True)
-        button("undo", "Undo", "Undo the last rating (U)", self.undo_last, end=True)
+        button("undo", "Undo", "Undo the last change (U)", self.undo_last, end=True)
         return self.bar
 
     @staticmethod
@@ -1595,14 +1713,23 @@ class Window(Gtk.Window):
         popup.show_all()
         return popup
 
+    def edits(self):
+        return [("right", "Rotate right", "R", lambda: self.turn(RIGHT)),
+                ("left", "Rotate left", "Shift+R", lambda: self.turn(LEFT)),
+                ("mirror", "Mirror", "H", lambda: self.turn(MIRROR)),
+                ("flip", "Flip upside down", "Shift+H", lambda: self.turn(FLIP)),
+                ("crop", "Crop…", "K", self.start_crop),
+                ("undo", "Back to the original", "", self.unedit)]
+
     def photo_menu(self, event):
         """The right-click menu, for the selection or the photo under the pointer."""
         def rate(value):
             return lambda: self.rate(value)
         self.context = self.make_menu(
             [("stars", f"{n} star{'s' * (n > 1)}", str(n), rate(n)) for n in range(5, 0, -1)]
-            + [("unrated", "Clear rating", "0", rate(0)), ("rejected", "Reject", "X", rate(REJECT)), None,
-               ("tag", "Tags…", "T", lambda: GLib.idle_add(self.tagger.open)),
+            + [("unrated", "Clear rating", "0", rate(0)), ("rejected", "Reject", "X", rate(REJECT)), None]
+            + self.edits() + [
+               None, ("tag", "Tags…", "T", lambda: GLib.idle_add(self.tagger.open)),
                ("details", "Creator and copyright…", "D", lambda: Credit(self)),
                ("export", "Export…", "E", lambda: Export(self)), None,
                ("all", "Select everything shown", "Ctrl+A", self.select_all)])
@@ -1815,6 +1942,129 @@ class Window(Gtk.Window):
         elif self.advance and photos[0] in self.shown:
             self.move(1)
 
+    def turn(self, by):
+        photos = self.targets()
+        if self.change([(photo, "turn", turned(photo.turn, by)) for photo in photos]) and len(photos) > 1:
+            done = {RIGHT: "rotated right", LEFT: "rotated left", MIRROR: "mirrored", FLIP: "flipped"}[by]
+            self.say(f"{count(len(photos))} {done}")
+
+    def unedit(self):
+        photos = [photo for photo in self.targets() if photo.edited()]
+        if not photos:
+            self.say("Not rotated or cropped")
+        elif self.change([(photo, field, value) for photo in photos
+                          for field, value in (("turn", 1), ("crop", None))]):
+            self.say(f"{count(len(photos))} back to the original")
+
+    # ---- cropping: the box is in fractions of the photo as it is shown, already turned
+
+    def start_crop(self):
+        photo = self.current()
+        if photo:
+            self.before_crop = self.view
+            self.set_view("single")
+            self.cropping, self.shape = turn_box(photo.crop or WHOLE, photo.turn), 0
+            self.unsay()
+            self.bar.set_sensitive(False)
+
+    def end_crop(self, save):
+        photo, box = self.current(), self.cropping
+        self.cropping = self.grab = None
+        self.bar.set_sensitive(True)
+        self.set_view(self.before_crop)
+        if save:
+            whole = max(box[0], box[1], 1 - box[2], 1 - box[3]) < 0.002
+            crop = None if whole else tuple(round(edge, 5) for edge in turn_box(box, photo.turn, back=True))
+            if crop != photo.crop:
+                self.change([(photo, "crop", crop)])
+
+    def set_shape(self, shape):
+        """Use the largest box of this shape, around the middle of the current one."""
+        self.shape = shape
+        ratio = self.crop_ratio()
+        if ratio:
+            left, top, right, bottom = self.cropping
+            w, h = min(1, ratio), min(1, 1 / ratio)
+            x = min(1 - w, max(0, (left + right - w) / 2))
+            y = min(1 - h, max(0, (top + bottom - h) / 2))
+            self.cropping = x, y, x + w, y + h
+
+    def crop_ratio(self):
+        """Width / height of the chosen shape, in fractions of the photo. 0 is free."""
+        shape, (_, _, w, h) = SHAPES[self.shape][1], self.crop_area
+        return 1 if shape == "same" else shape * h / w
+
+    def whole_crop(self):
+        self.cropping, self.shape = WHOLE, 0
+
+    def crop_key(self, plain):
+        if plain in ("Return", "KP_Enter"):
+            self.end_crop(True)
+        elif plain in ("Escape", "k"):
+            self.end_crop(False)
+        elif plain == "a":
+            self.set_shape((self.shape + 1) % len(SHAPES))
+        elif plain in ("0", "KP_0"):
+            self.whole_crop()
+
+    def crop_menu(self, event):
+        self.context = self.make_menu(
+            [("crop", "Save", "Enter", lambda: self.end_crop(True)),
+             ("rejected", "Cancel", "Esc", lambda: self.end_crop(False)), None]
+            + [("all" if i == self.shape else "single", name, "A" if i == 0 else "", lambda i=i: self.set_shape(i))
+               for i, (name, _) in enumerate(SHAPES)]
+            + [None, ("undo", "Whole photo", "0", self.whole_crop)])
+        self.context.attach_to_widget(self.area)
+        self.context.popup_at_pointer(event)
+
+    def crop_press(self, event):
+        """Decide what a drag will do: move an edge or corner, move the box, or draw a new one."""
+        ax, ay, aw, ah = self.crop_area
+        x, y = (event.x - ax) / aw, (event.y - ay) / ah
+        left, top, right, bottom = self.cropping
+        nx, ny = 12 / aw, 12 / ah
+        if not (left - nx < x < right + nx and top - ny < y < bottom + ny):
+            x, y = min(1, max(0, x)), min(1, max(0, y))
+            self.grab = "xy", x, y, self.cropping
+            return
+        # Dragging one side keeps the opposite one where it is.
+        side = "x" if min(abs(x - left), abs(x - right)) < nx else ""
+        side += "y" if min(abs(y - top), abs(y - bottom)) < ny else ""
+        if side:
+            self.grab = (side, right if abs(x - left) < abs(x - right) else left,
+                         bottom if abs(y - top) < abs(y - bottom) else top, self.cropping)
+        else:
+            self.grab = "move", x, y, self.cropping
+
+    def crop_drag(self, event):
+        ax, ay, aw, ah = self.crop_area
+        x, y = (event.x - ax) / aw, (event.y - ay) / ah
+        side, fx, fy, (left, top, right, bottom) = self.grab
+        if side == "move":
+            dx = min(1 - right, max(-left, x - fx))
+            dy = min(1 - bottom, max(-top, y - fy))
+            self.cropping = left + dx, top + dy, right + dx, bottom + dy
+            return
+        x, y, ratio = min(1, max(0, x)), min(1, max(0, y)), self.crop_ratio()
+        if ratio:
+            # A side without a corner grows its box away from the top or left.
+            east, south = x >= fx if "x" in side else fx < 0.5, y >= fy if "y" in side else fy < 0.5
+            if side == "x":
+                fy, south = top, True
+            elif side == "y":
+                fx, east = left, True
+            w = max(abs(x - fx) if "x" in side else 0, abs(y - fy) * ratio if "y" in side else 0)
+            w = min(w, 1 - fx if east else fx, (1 - fy if south else fy) * ratio)
+            x, y = fx + (w if east else -w), fy + (w if south else -w) / ratio
+        elif side == "x":
+            fy, y = top, bottom
+        elif side == "y":
+            fx, x = left, right
+        if abs(x - fx) * aw >= 20 and abs(y - fy) * ah >= 20:
+            self.cropping = min(x, fx), min(y, fy), max(x, fx), max(y, fy)
+
+    # ---- tags and saving
+
     def add_tags(self, photos, tags):
         """Add tags to photos, and remember them for next time."""
         changes = []
@@ -1832,7 +2082,7 @@ class Window(Gtk.Window):
             self.say("Already tagged: " + ", ".join(tags))
 
     def change(self, changes):
-        """Save new ratings or tags as one step that can be undone. True if all were saved."""
+        """Save changes as one step that can be undone. True if all were saved."""
         before = self.apply(changes)
         if before:
             self.undo.append(before)
@@ -1922,6 +2172,10 @@ class Window(Gtk.Window):
         plain = Gdk.keyval_name(Gdk.keyval_to_lower(key if found else event.keyval)) or ""
         typed = Gdk.keyval_name(event.keyval) or ""
         shift = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+        if self.cropping:
+            self.crop_key(plain)
+            self.refresh()
+            return True
         if event.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK):
             if plain in ("q", "w"):
                 self.close()
@@ -2010,6 +2264,12 @@ class Window(Gtk.Window):
             self.remember()
         elif plain == "e":
             Export(self)
+        elif plain == "r":
+            self.turn(LEFT if shift else RIGHT)
+        elif plain == "h":
+            self.turn(FLIP if shift else MIRROR)
+        elif plain == "k":
+            self.start_crop()
         elif plain == "o":
             self.choose()
         elif plain == "F11":
@@ -2037,6 +2297,13 @@ class Window(Gtk.Window):
                          and box[1] <= event.y < box[1] + box[3]), None)
         if self.help:
             self.help = False
+        elif self.cropping:
+            if event.button == 3 and event.type == Gdk.EventType.BUTTON_PRESS:
+                self.crop_menu(event)
+            elif event.button == 1 and event.type == Gdk.EventType.BUTTON_PRESS:
+                self.crop_press(event)
+            elif event.type == Gdk.EventType._2BUTTON_PRESS and self.grab and self.grab[0] == "move":
+                self.end_crop(True)
         elif event.button == 1:
             star, hit = at(self.stars), at(self.hits)
             if star is not None:
@@ -2070,15 +2337,23 @@ class Window(Gtk.Window):
         return True
 
     def on_motion(self, _widget, event):
+        if self.cropping:
+            if self.grab:
+                self.crop_drag(event)
+                self.area.queue_draw()
+            return
         surface = self.zoom and self.current() and self.loader.get((self.current().path, None))
         if surface and self.drag:
             x, y, cx, cy = self.drag
             k = self.get_scale_factor()
-            self.center = [min(1, max(0, cx - (event.x - x) * k / surface.get_width())),
-                           min(1, max(0, cy - (event.y - y) * k / surface.get_height()))]
+            w, h = self.current().outline(surface.get_width(), surface.get_height())
+            self.center = [min(1, max(0, cx - (event.x - x) * k / w)),
+                           min(1, max(0, cy - (event.y - y) * k / h))]
             self.area.queue_draw()
 
     def on_scroll(self, _widget, event):
+        if self.cropping:
+            return True
         smooth, _dx, dy = event.get_scroll_deltas()
         if not smooth:
             dy = {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.DOWN: 1}.get(event.direction, 0)
@@ -2109,9 +2384,9 @@ class Window(Gtk.Window):
         cr.set_source_rgb(*BG)
         cr.paint()
         self.stars = []
-        if self.info or self.message:
+        if self.info or self.message or self.cropping:
             self.paint_bar(cr, width, height)
-        if self.info:
+        if self.info or self.cropping:
             height -= BAR
         total = width
         if self.settings["panel"]:
@@ -2122,6 +2397,8 @@ class Window(Gtk.Window):
         if not self.shown:
             text = "Nothing matches this filter" if self.photos else "No photos here – press O to open a folder"
             self.text(cr, text, width / 2, height / 2, DIM, 15, 0.5)
+        elif self.cropping:
+            self.paint_crop(cr, width, height, wants)
         elif self.view == "grid":
             self.paint_grid(cr, width, height, wants)
         elif self.view in ("pair", "quad"):
@@ -2147,6 +2424,7 @@ class Window(Gtk.Window):
                     "Lens": info["lens"], "Exposure": exposure, "ISO": info["iso"],
                     "Focal length": info["focal"], "Compensation": info["bias"],
                     "Size": f"{w} × {h}  ({w * h / 1e6:.1f} MP)",
+                    "After edits": "{:.0f} × {:.0f}".format(*photo.outline(w, h)) if photo.edited() else "",
                     "File size": f"{info['bytes'] / 1e6:.1f} MB  {info['type']}",
                     "Color": "" if info["bw"] is None else self.filter_name("bw", info["bw"]),
                     "Location": "Saved in this photo" if info["gps"] else "",
@@ -2225,23 +2503,91 @@ class Window(Gtk.Window):
                          0.25 if photo.rating == REJECT else 1)
         self.paint_rating(cr, photo.rating, x + w / 2, y + h - label / 2, 5.5)
 
-    def paint_photo(self, cr, photo, x, y, w, h, wants, alpha=1):
-        key = (photo.path, self.box(w, h))
+    def key(self, photo, w, h):
+        """What to load to show a photo this big. A crop needs a larger version of the whole."""
+        left, top, right, bottom = photo.crop or WHOLE
+        zoom = 1 if self.cropping else 1 / min(right - left, bottom - top)
+        return photo.path, self.box(w * zoom, h * zoom)
+
+    def best(self, photo, w, h, wants):
+        """Ask for a photo and return the best version so far, None, or False if it is unreadable."""
+        key = self.key(photo, w, h)
         wants.append(key)
         surface = self.loader.get(key)
-        if surface is None:
-            surface = (self.loader.get((photo.path, THUMB))  # blurry beats blank
-                       or self.loader.get((photo.path, TINY)) or None)
+        if surface is None:  # blurry beats blank
+            surface = self.loader.get((photo.path, THUMB)) or self.loader.get((photo.path, TINY)) or None
+        return surface
+
+    @staticmethod
+    def place(cr, photo, surface, crop):
+        """Set up the surface so its cropped and turned photo fills the space from 0, 0."""
+        sw, sh = surface.get_width(), surface.get_height()
+        left, top, right, bottom = crop or WHOLE
+        w, h = (right - left) * sw, (bottom - top) * sh
+        xx, yx, xy, yy = TURNS[photo.turn]
+        cr.transform(cairo.Matrix(xx, yx, xy, yy, w * (xx < 0) + h * (xy < 0), w * (yx < 0) + h * (yy < 0)))
+        if crop:
+            cr.rectangle(0, 0, w, h)
+            cr.clip()
+        cr.set_source_surface(surface, -left * sw, -top * sh)
+
+    def paint_crop(self, cr, width, height, wants):
+        photo, margin = self.current(), 24
+        surface = self.best(photo, width - 2 * margin, height - 2 * margin, wants)
+        if not surface:
+            return self.text(cr, "Can't read this photo" if surface is False else "Loading…",
+                             width / 2, height / 2, DIM, 13, 0.5)
+        w, h = surface.get_width(), surface.get_height()
+        if photo.turn > 4:
+            w, h = h, w
+        k = min((width - 2 * margin) / w, (height - 2 * margin) / h)
+        x, y = round((width - w * k) / 2), round((height - h * k) / 2)
+        self.crop_area = x, y, w * k, h * k
+        cr.save()
+        cr.translate(x, y)
+        cr.scale(k, k)
+        self.place(cr, photo, surface, None)
+        cr.get_source().set_filter(cairo.FILTER_GOOD)
+        cr.paint()
+        cr.restore()
+        left, top, right, bottom = self.cropping
+        bx, by, bw, bh = x + left * w * k, y + top * h * k, (right - left) * w * k, (bottom - top) * h * k
+        cr.save()
+        cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+        cr.rectangle(0, 0, width, height)
+        cr.rectangle(bx, by, bw, bh)
+        cr.set_source_rgba(*BG, 0.72)
+        cr.fill()
+        cr.restore()
+        cr.set_line_width(1)
+        cr.set_source_rgba(1, 1, 1, 0.3)
+        for i in (1, 2):
+            cr.move_to(bx + bw * i / 3, by)
+            cr.rel_line_to(0, bh)
+            cr.move_to(bx, by + bh * i / 3)
+            cr.rel_line_to(bw, 0)
+        cr.stroke()
+        cr.set_source_rgb(0.9, 0.9, 0.9)
+        cr.rectangle(bx, by, bw, bh)
+        cr.stroke()
+        for i in (0, 0.5, 1):
+            for j in (0, 0.5, 1):
+                if (i, j) != (0.5, 0.5):
+                    cr.rectangle(bx + bw * i - 4, by + bh * j - 4, 8, 8)
+        cr.fill()
+
+    def paint_photo(self, cr, photo, x, y, w, h, wants, alpha=1):
+        surface = self.best(photo, w, h, wants)
         if surface is False:
             return self.text(cr, "Can't read " + photo.path.name, x + w / 2, y + h / 2, DIM, 11, 0.5)
         if surface is None:
             return
-        sw, sh = surface.get_width(), surface.get_height()
+        sw, sh = photo.outline(surface.get_width(), surface.get_height())
         k = min(w / sw, h / sh)
         cr.save()
         cr.translate(round(x + (w - sw * k) / 2), round(y + (h - sh * k) / 2))
         cr.scale(k, k)
-        cr.set_source_surface(surface, 0, 0)
+        self.place(cr, photo, surface, photo.crop)
         cr.get_source().set_filter(cairo.FILTER_GOOD)
         cr.paint_with_alpha(alpha)
         cr.restore()
@@ -2257,7 +2603,7 @@ class Window(Gtk.Window):
         cr.clip()
         if full:
             k = self.get_scale_factor()
-            sw, sh = full.get_width() / k, full.get_height() / k
+            sw, sh = (side / k for side in photo.outline(full.get_width(), full.get_height()))
 
             def offset(view, image, center):
                 if image <= view:
@@ -2266,7 +2612,7 @@ class Window(Gtk.Window):
             cr.translate(round(offset(width, sw, self.center[0])),
                          round(offset(height, sh, self.center[1])))
             cr.scale(1 / k, 1 / k)
-            cr.set_source_surface(full, 0, 0)
+            self.place(cr, photo, full, photo.crop)
             cr.paint()
         else:
             self.paint_photo(cr, photo, 0, 0, width, height, wants)
@@ -2274,7 +2620,7 @@ class Window(Gtk.Window):
         near = self.shown[self.cur + 1:self.cur + 4] + self.shown[max(0, self.cur - 1):self.cur]
         if self.zoom:
             wants[:0] = [(p.path, None) for p in [photo] + near[:1]]
-        wants += [(p.path, self.box(width, height)) for p in near]
+        wants += [self.key(p, width, height) for p in near]
         if self.view == "film":
             cr.set_source_rgb(*PANEL)
             cr.rectangle(0, height, width, STRIP)
@@ -2300,6 +2646,9 @@ class Window(Gtk.Window):
         cr.rectangle(0, y, width, BAR)
         cr.fill()
         y += BAR / 2
+        if self.cropping:
+            return self.text(cr, f"Drag to crop   ·   Enter  save   ·   Esc  cancel   ·   A  shape: "
+                                 f"{SHAPES[self.shape][0].lower()}   ·   0  whole photo", 10, y, TEXT, 12)
         photo = self.current()
         cr.save()
         cr.rectangle(0, height - BAR, width / 2 - 90, BAR)
