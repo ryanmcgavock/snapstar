@@ -36,7 +36,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 warnings.simplefilter("ignore", Image.DecompressionBombWarning)
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
 REJECT = -1
 PICK = 3  # this many stars or more counts as a pick
@@ -56,7 +56,15 @@ LOG = xdg("XDG_DATA_HOME", ".local/share") / "imported.tsv"
 # ---------------------------------------------------------------- settings
 
 MONTHLY = "%Y-%m"
-DEFAULTS = {"library": "", "folders": MONTHLY, "rename": False, "creator": "", "copyright": "",
+
+
+def account_name():
+    name = GLib.get_real_name()
+    return name if name and name != "Unknown" else GLib.get_user_name()
+
+
+DEFAULTS = {"version": 2, "library": "", "folders": MONTHLY, "rename": False, "advance": False,
+            "creator": account_name(), "copyright": "© {year} {creator}", "last_creator": "", "last_copyright": "",
             "tags": "", "recent_tags": [],
             "export": "google", "export_edge": 2048, "export_quality": 85, "export_details": "all", "panel": False, "last": ""}
 
@@ -64,6 +72,8 @@ DEFAULTS = {"library": "", "folders": MONTHLY, "rename": False, "creator": "", "
 def load_settings():
     try:
         saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
+        if "version" not in saved:  # before 1.2 these started out empty, so empty was not a choice
+            saved = {k: v for k, v in saved.items() if v or k not in ("creator", "copyright")}
         return DEFAULTS | {k: v for k, v in saved.items()
                            if k in DEFAULTS and type(v) is type(DEFAULTS[k])}
     except (OSError, ValueError, AttributeError):
@@ -290,11 +300,19 @@ def write_rating(photo, rating):
     write_atomic(path, text.encode("utf-8"))
 
 
-def import_sidecar(settings):
-    """The sidecar new photos get on import, or "" if the options add nothing."""
+def fill_in(text, year, creator):
+    """A copyright notice with its {year} and {creator} filled in. Without a creator there is none."""
+    if "{creator}" in text and not creator:
+        return ""
+    return text.replace("{year}", str(year)).replace("{creator}", creator).strip()
+
+
+def import_sidecar(settings, year):
+    """The sidecar a new photo gets on import, or "" if the options add nothing."""
     text = blank = NEW_SIDECAR.format(0)
-    for field in ("creator", "copyright"):
-        text = with_list(text, field, [settings[field].strip()] if settings[field].strip() else [])
+    creator = settings["creator"].strip()
+    for field, value in (("creator", creator), ("copyright", fill_in(settings["copyright"], year, creator))):
+        text = with_list(text, field, [value] if value else [])
     text = with_tags(text, split_tags(settings["tags"]))
     return text if text != blank else ""
 
@@ -412,7 +430,9 @@ def shot_with(path):
 
 
 def subfolder(pattern, when, camera):
-    """The folder a photo belongs in, relative to the library."""
+    """The folder a photo belongs in, relative to the library. An empty pattern means no subfolders."""
+    if not pattern.strip():
+        return Path()
     camera = re.sub(r'[/\\:*?"<>|]', "-", camera).strip(". ") or "Unknown camera"
     parts = when.strftime(pattern).replace("{camera}", camera).split("/")
     parts = [part.strip() for part in parts if part.strip()]
@@ -434,6 +454,15 @@ def free_name(folder, name, claimed):
         n += 1
         path = folder / f"{stem}_{n}{ext}"
     return path
+
+
+def sorted_folder(dest, pattern, when, camera):
+    """The full folder for a photo. If dest already is that month's folder, there is no second one in it."""
+    parts = subfolder(pattern, when, camera).parts
+    for n in range(len(parts), 0, -1):
+        if dest.parts[-n:] == parts[:n]:
+            return dest.joinpath(*parts[n:])
+    return dest.joinpath(*parts)
 
 
 def remember_imports(keys):
@@ -460,18 +489,24 @@ def copy_verified(src, dst):
 class ImportPlan:
     """What importing source would do. Nothing is copied until run()."""
 
-    def __init__(self, source, settings, cancel=threading.Event()):
+    def __init__(self, source, settings, cancel=threading.Event(), into=None, event=""):
+        """Photos are sorted into the library, or all go directly in the folder given as into."""
         self.settings, self.cancel = settings, cancel
-        dest = library(settings)
+        home = library(settings)
+        dest = self.dest = into or home
+        self.pattern = "" if into else settings["folders"]
         root = source / "DCIM" if (source / "DCIM").is_dir() else source
-        if dest.resolve().is_relative_to(root.resolve()):
+        if home.resolve().is_relative_to(root.resolve()):
             raise ValueError("That folder contains your library, so there is nothing to import from it")
+        if dest.resolve().is_relative_to(root.resolve()):
+            raise ValueError("You can't import a folder into itself")
         files = sorted(Path(folder, name) for folder, _, names in os.walk(root) for name in names
                        if not name.startswith(".") and os.path.splitext(name)[1].lower() in IMPORTABLE)
         seen = set(LOG.read_text(encoding="utf-8").splitlines()) if LOG.exists() else set()
-        self.new, self.known, self.total, claimed = [], [], len(files), set()
+        self.found, self.known, self.total = [], [], len(files)
         have = {}  # every file in the library and in this import, by size
-        for folder, inside, names in os.walk(dest):
+        places = [home] if dest.resolve().is_relative_to(home.resolve()) else [home, dest]
+        for folder, inside, names in (found for place in places for found in os.walk(place)):
             inside[:] = [d for d in inside if d != EXPORT and not d.startswith(".")]
             for name in names:
                 if os.path.splitext(name)[1].lower() in IMPORTABLE:
@@ -496,22 +531,35 @@ class ImportPlan:
                 self.known.append(key)
                 continue
             twins.append(src)
-            name = f"{when:%Y%m%d_%H%M%S}_{src.name}" if settings["rename"] else src.name
-            dst = free_name(dest / subfolder(settings["folders"], when, camera), name, claimed)
+            self.found.append((src, when, camera, key))
+        remember_imports(self.known)
+        self.bytes = sum(src.stat().st_size for src, *_ in self.found)
+        self.arrange(event)
+
+    def arrange(self, event):
+        """Decide where each photo goes. An event gets one folder, in the month most of its photos are from."""
+        event = re.sub(r'[/\\:*?"<>|]', "-", event).strip(". ")
+        if event.casefold() == EXPORT:
+            raise ValueError(f"“{event}” is the name for exported copies. Pick another name for the event")
+        folders = [sorted_folder(self.dest, self.pattern, when, camera) for _, when, camera, _ in self.found]
+        if event and folders:
+            most = Counter(folders).most_common(1)[0][0]
+            folders = [most if most.name == event else most / event] * len(folders)
+        self.new, claimed = [], set()
+        for (src, when, _, key), folder in zip(self.found, folders):
+            name = f"{when:%Y%m%d_%H%M%S}_{src.name}" if self.settings["rename"] else src.name
+            dst = free_name(folder, name, claimed)
             claimed.add(dst)
             self.new.append((src, dst, key))
-        remember_imports(self.known)
-        self.bytes = sum(src.stat().st_size for src, _, _ in self.new)
         self.folders = Counter(dst.parent for _, dst, _ in self.new)
 
     def run(self, progress=lambda done: None):
         """Copy everything new, checking each copy. Returns how many were copied."""
-        space = library(self.settings)
+        space = self.dest
         while not space.exists():
             space = space.parent
         if self.bytes + 500_000_000 > shutil.disk_usage(space).free:
             raise OSError("Not enough free space for these photos")
-        extra = import_sidecar(self.settings)
         done = 0
         for src, dst, key in self.new:
             if self.cancel.is_set():
@@ -520,7 +568,7 @@ class ImportPlan:
             if not sidecar(dst).exists():
                 if sidecar(src).exists():
                     shutil.copy2(sidecar(src), sidecar(dst))
-                elif extra:
+                elif extra := import_sidecar(self.settings, key.split("\t")[2][:4]):
                     write_atomic(sidecar(dst), extra.encode("utf-8"))
             remember_imports([key])
             done += 1
@@ -866,6 +914,7 @@ CSS = b"""
 .bar button { background: none; border: none; box-shadow: none; text-shadow: none;
               color: #a8a8a8; font-size: 12px; min-height: 22px; padding: 0 9px; }
 .bar button:hover, .bar button:checked { background: #303030; color: #e6e6e6; }
+.bar button.on { background: #3a3323; color: #e0b34d; }
 .dialog { background: #1a1a1a; }
 .dialog label, .dialog checkbutton { color: #c8c8c8; font-size: 13px; }
 .dialog button, .dialog entry { background: #2a2a2a; color: #dcdcdc; border: 1px solid #3a3a3a;
@@ -886,18 +935,19 @@ CSS = b"""
 VIEWS = {"grid": "Grid", "single": "Single photo", "film": "Filmstrip",
          "pair": "Compare 2", "quad": "Compare 4"}
 FILTERS = {"camera": "Camera", "lens": "Lens", "bw": "Color", "type": "File type", "tag": "Tags"}
-FOLDERS = {MONTHLY: "Month", "%Y/%Y-%m": "Year / month", "%Y-%m-%d": "Day",
+FOLDERS = {"": "No subfolders", MONTHLY: "Month", "%Y/%Y-%m": "Year / month", "%Y-%m-%d": "Day",
            "%Y-%m/%Y-%m-%d": "Month / day", "%Y": "Year", "{camera}/%Y-%m": "Camera / month",
            "%Y-%m/{camera}": "Month / camera"}
 SHOWS = {None: "Everything", 5: "5 stars", 4: "4+ stars", 3: "3+ stars", 2: "2+ stars",
          1: "1+ stars", 0: "Not rated", REJECT: "Rejected"}
+FLASH = 0.9  # seconds a new rating is shown on its photo
 CELLS = [110, 150, 200, 270, 360, 480]
 
 SHAPES = [("Any shape", 0), ("Same as the photo", "same"), ("Square", 1), ("4:5", 4 / 5), ("5:4", 5 / 4),
           ("2:3", 2 / 3), ("3:2", 3 / 2), ("9:16", 9 / 16), ("16:9", 16 / 9)]
 HELP = [
     ("Rate", [("1 – 5", "stars"), ("X", "reject"), ("0", "clear rating"),
-              ("U", "undo"), ("A", "auto-advance on / off")]),
+              ("U", "undo"), ("A", "move on after rating, or stay")]),
     ("Tag", [("T", "add or remove tags"), ("Shift + T", "add the last tags again"),
              ("D", "creator and copyright")]),
     ("Edit", [("R  /  Shift + R", "rotate right / left"), ("H  /  Shift + H", "mirror / flip"),
@@ -1073,7 +1123,9 @@ class Options(Dialog):
         self.library = str(library(now))
         self.place = Gtk.Button(label=self.library)
         self.place.connect("clicked", self.pick_library)
-        self.row("Import into", self.place)
+        self.row("Library", self.place)
+        self.note().set_text("Your main photo folder. New photos are sorted into it, and checked against it "
+                             "for duplicates.")
         self.preset = Gtk.ComboBoxText()
         for pattern, name in FOLDERS.items():
             self.preset.append(pattern, name)
@@ -1085,13 +1137,13 @@ class Options(Dialog):
         self.row("Names", self.rename)
         self.example = self.note()
         self.creator = Gtk.Entry(text=now["creator"], placeholder_text="Your name")
-        self.copyright = Gtk.Entry(text=now["copyright"], placeholder_text="© Your name, CC BY 4.0 …")
+        self.copyright = Gtk.Entry(text=now["copyright"], placeholder_text="© {year} {creator}")
         self.tags = Gtk.Entry(text=now["tags"], placeholder_text="family, holiday")
         self.row("Creator", self.creator)
         self.row("Copyright", self.copyright)
         self.row("Tags", self.tags)
         self.note().set_text("These are added to photos as you import them, in the .xmp file beside "
-                             "each one. Leave them empty to add nothing.")
+                             "each one. {year} and {creator} are filled in. Leave them empty to add nothing.")
         _, self.save_button = self.buttons(("Cancel", self.close, False), ("Save", self.save, True))
         self.preset.connect("changed", self.on_preset)
         self.pattern.connect("changed", self.check)
@@ -1101,7 +1153,7 @@ class Options(Dialog):
         self.on_preset()
 
     def pick_library(self, _):
-        folder = self.choose_folder("Import into", self.library)
+        folder = self.choose_folder("Library", self.library)
         if folder:
             self.library = folder
             self.place.set_label(folder)
@@ -1117,9 +1169,10 @@ class Options(Dialog):
     def check(self, *_):
         when = datetime.now()
         try:
-            folder = subfolder(self.pattern.get_text(), when, "X100T")
+            root = Path(self.library)
+            folder = sorted_folder(root, self.pattern.get_text(), when, "X100T").relative_to(root.parent)
             name = f"{when:%Y%m%d_%H%M%S}_" * self.rename.get_active() + "DSCF0001.JPG"
-            text = f"Example: {Path(self.library).name}/{folder}/{name}"
+            text = f"Example: {folder}/{name}"
             if self.preset.get_active_id() == "custom":
                 text += "\n%Y year, %m month, %d day, {camera} camera, / for a folder inside a folder"
         except ValueError as e:
@@ -1146,13 +1199,18 @@ class Import(Dialog):
         self.folder = Gtk.Button(label="Choose folder…")
         self.folder.connect("clicked", self.pick_source)
         self.row("From", self.source, self.folder)
-        self.into = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
-        self.row("Into", self.into)
+        self.into, self.place, self.places = Gtk.ComboBoxText(), Gtk.Button(label="Choose folder…"), {}
+        self.place.connect("clicked", self.pick_place)
+        self.chosen_place = None
+        self.row("Into", self.into, self.place)
+        self.event = Gtk.Entry(placeholder_text="Optional: a folder for these, like Family Christmas")
+        self.event.connect("changed", lambda _: self.plan and self.show_plan())
+        self.row("Event", self.event)
         self.summary = self.note()
         self.progress = Gtk.ProgressBar()
         self.wide(self.progress)
         self.options, self.start, self.cancel_button = self.buttons(
-            ("Options…", lambda: Options(self, app, self.look), False),
+            ("Options…", lambda: Options(self, app, self.list_places), False),
             ("Import", self.run, True), ("Cancel", self.close, True))
         self.plan, self.running, self.chosen, self.closed = None, False, None, False
         self.cancel = threading.Event()
@@ -1162,7 +1220,9 @@ class Import(Dialog):
         self.volumes, self.mounting = {}, None
         self.connect("destroy", self.on_destroy)
         self.source.connect("changed", self.look)
+        self.into.connect("changed", self.look)
         self.show_all()
+        self.list_places(look=False)
         self.list_cards()
 
     def on_destroy(self, _):
@@ -1187,6 +1247,34 @@ class Import(Dialog):
         self.source.handler_unblock_by_func(self.look)
         self.look()
 
+    def list_places(self, look=True):
+        """Offer the library, the folder that is open and any folder that was chosen."""
+        settings, before = self.app.settings, self.into.get_active_id()
+        root, pattern, here = library(settings), settings["folders"], self.app.folder
+        how = "no subfolders" if not pattern else f"by {FOLDERS[pattern].lower()}" if pattern in FOLDERS else pattern
+        self.places = {"library": (f"Library ({root.name}), {how}", None)}
+        if here.is_dir() and EXPORT not in here.parts and (here != root or pattern):
+            self.places[str(here)] = f"Open folder ({here.name}), no subfolders", here
+        if self.chosen_place:
+            self.places.setdefault(str(self.chosen_place), (f"{self.chosen_place.name}, no subfolders",
+                                                            self.chosen_place))
+        self.into.handler_block_by_func(self.look)
+        self.into.remove_all()
+        for key, (text, _) in self.places.items():
+            self.into.append(key, text)
+        if not (before and self.into.set_active_id(before)):
+            self.into.set_active(0)
+        self.into.handler_unblock_by_func(self.look)
+        if look:
+            self.look()
+
+    def pick_place(self, _):
+        folder = self.choose_folder("Import into", self.app.folder)
+        if folder:
+            self.chosen_place = Path(folder)
+            self.list_places(look=False)
+            self.into.set_active_id(folder)
+
     def pick_source(self, _):
         folder = self.choose_folder("Import from", Path.home())
         if folder:
@@ -1203,7 +1291,7 @@ class Import(Dialog):
         self.start.set_label("Import")
         self.progress.set_fraction(0)
         settings = dict(self.app.settings)
-        self.into.set_text(f"{library(settings)}  ·  {FOLDERS.get(settings['folders'], settings['folders'])}")
+        into = self.places[self.into.get_active_id()][1]
         source = self.source.get_active_id()
         if not source:
             return self.summary.set_text(
@@ -1215,7 +1303,7 @@ class Import(Dialog):
 
         def work():
             try:
-                result = ImportPlan(Path(source), settings, cancel)
+                result = ImportPlan(Path(source), settings, cancel, into)
             except (OSError, ValueError) as e:
                 result = e
             GLib.idle_add(show, result)
@@ -1226,20 +1314,28 @@ class Import(Dialog):
             if isinstance(result, Exception):
                 return self.summary.set_text(str(result))
             self.plan = result
-            n = len(result.new)
-            lines = [f"{result.total} on the card or folder, {n} new ({result.bytes / 1e9:.2f} GB)"]
-            if result.total > n:
-                lines[0] += f", {result.total - n} already imported"
-            shown = sorted(result.folders.items())
-            root = library(settings)
-            lines += [f"    {count}  →  {folder.relative_to(root)}" for folder, count in shown[:8]]
-            if len(shown) > 8:
-                lines.append(f"    and {len(shown) - 8} more folders")
-            self.summary.set_text("\n".join(lines))
-            self.start.set_sensitive(n > 0)
-            self.start.set_label(f"Import {n}" if n else "Nothing new")
+            self.show_plan()
 
         threading.Thread(target=work, daemon=True).start()
+
+    def show_plan(self):
+        plan = self.plan
+        try:
+            plan.arrange(self.event.get_text())
+        except ValueError as e:
+            self.start.set_sensitive(False)
+            return self.summary.set_text(str(e))
+        n = len(plan.new)
+        lines = [f"{plan.total} on the card or folder, {n} new ({plan.bytes / 1e9:.2f} GB)"]
+        if plan.total > n:
+            lines[0] += f", {plan.total - n} already imported"
+        shown = sorted(plan.folders.items())
+        lines += [f"    {count}  →  {folder.relative_to(plan.dest.parent)}" for folder, count in shown[:8]]
+        if len(shown) > 8:
+            lines.append(f"    and {len(shown) - 8} more folders")
+        self.summary.set_text("\n".join(lines))
+        self.start.set_sensitive(n > 0)
+        self.start.set_label(f"Import {n}" if n else "Nothing new")
 
     def mount(self, device):
         """Mount a card, then look at it."""
@@ -1272,7 +1368,7 @@ class Import(Dialog):
     def run(self):
         plan, self.running = self.plan, True
         total = len(plan.new)
-        for widget in (self.source, self.folder, self.options, self.start):
+        for widget in (self.source, self.folder, self.into, self.place, self.event, self.options, self.start):
             widget.set_sensitive(False)
         self.cancel_button.set_label("Stop")
 
@@ -1563,7 +1659,8 @@ class Credit(Dialog):
         n = len(self.photos)
         super().__init__(app, "Creator and copyright")
         self.note().set_text(f"For {n} selected photos" if n > 1 else f"For {self.photos[0].path.name}")
-        self.fields = {}
+        self.app, self.fields = app, {}
+        self.years = {photo: self.year(photo) for photo in self.photos}
         for field, title in (("creator", "Creator"), ("copyright", "Copyright")):
             values = {getattr(photo, field) for photo in self.photos}
             same = values.pop() if len(values) == 1 else None
@@ -1572,6 +1669,14 @@ class Credit(Dialog):
             entry.connect("activate", lambda _: self.save())
             self.fields[field] = entry, same
             self.row(title, entry)
+        # Photos without a credit get the last one used, or the one from Options, to accept or change.
+        creator, copyright = (self.fields[field] for field in ("creator", "copyright"))
+        if creator[1] == "":
+            creator[0].set_text(app.settings["last_creator"] or app.settings["creator"])
+        self.suggested = ""
+        if copyright[1] == "":
+            self.suggest()
+            creator[0].connect("changed", self.suggest)
         mixed = [field for field, (_, same) in self.fields.items() if same is None]
         if mixed:
             self.note().set_text(f"These photos have different values for {' and '.join(mixed)}. "
@@ -1579,12 +1684,33 @@ class Credit(Dialog):
         self.buttons(("Cancel", self.close, False), ("Save", self.save, True))
         self.show_all()
 
+    def year(self, photo):
+        info = self.app.loader.info.get(photo.path) or {}
+        return info.get("taken", "")[:4] or str(datetime.fromtimestamp(photo.path.stat().st_mtime).year)
+
+    def suggest(self, *_):
+        """Keep the suggested notice in step with the creator, until it is edited."""
+        entry, creator = self.fields["copyright"][0], self.fields["creator"][0].get_text().strip()
+        if entry.get_text() == self.suggested:
+            settings, years = self.app.settings, set(self.years.values())
+            self.suggested = fill_in(settings["last_copyright"] or settings["copyright"],
+                                     years.pop() if len(years) == 1 else "{year}", creator)
+            entry.set_text(self.suggested)
+
     def save(self):
-        changes = []
-        for field, (entry, before) in self.fields.items():
-            value = entry.get_text().strip()
-            if value != (before or ""):  # an untouched field leaves differing values alone
-                changes += [(photo, field, value) for photo in self.photos if getattr(photo, field) != value]
+        changes, settings = [], self.app.settings
+        creator, copyright = (self.fields[field][0].get_text().strip() for field in ("creator", "copyright"))
+        if creator != (self.fields["creator"][1] or ""):  # an untouched field leaves differing values alone
+            changes += [(photo, "creator", creator) for photo in self.photos if photo.creator != creator]
+            settings["last_creator"] = creator
+        if copyright != (self.fields["copyright"][1] or ""):
+            for photo in self.photos:
+                notice = fill_in(copyright, self.years[photo], creator or photo.creator)
+                if photo.copyright != notice:
+                    changes.append((photo, "copyright", notice))
+            notice, years = copyright.replace(creator or "{creator}", "{creator}"), set(self.years.values())
+            settings["last_copyright"] = notice.replace(years.pop(), "{year}") if len(years) == 1 else notice
+        self.app.remember()
         self.close()
         if changes and self.app.change(changes):
             self.app.say(f"Saved for {count(len({id(photo) for photo, _, _ in changes}))}")
@@ -1602,6 +1728,7 @@ class Window(Gtk.Window):
                              | Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON1_MOTION_MASK)
         layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         layout.pack_start(self.toolbar(), False, False, 0)
+        layout.pack_start(self.crop_toolbar(), False, False, 0)
         layout.pack_start(self.area, True, True, 0)
         self.add(layout)
         self.area.connect("draw", lambda w, cr: self.paint(
@@ -1619,7 +1746,8 @@ class Window(Gtk.Window):
         self.cell = 2
         self.scroll, self.follow = 0, True
         self.zoom, self.center = False, [0.5, 0.5]
-        self.advance, self.info, self.help, self.full = True, True, False, False
+        self.advance, self.info, self.help, self.full = self.settings["advance"], True, False, False
+        self.flash = None  # the rating just given, shown on its photos
         self.message, self.timer = "", 0
         self.size = (1280, 800)
         self.hits, self.stars = [], []
@@ -1671,7 +1799,7 @@ class Window(Gtk.Window):
         ] + [
             None, ("zoom", "Zoom to 100%", "Z", press("z")),
             ("full", "Full screen", "F11", press("F11")), ("hide", "Hide the bars", "I", press("i")),
-            None, ("advance", "Auto-advance on / off", "A", press("a")),
+            None, ("advance", "Move on after rating: on / off", "A", press("a")),
         ])
         keys = {None: "Shift+0", 0: "N", REJECT: "Shift+X"}
         self.show_menu = menu("Choose which photos to show", [
@@ -1689,6 +1817,29 @@ class Window(Gtk.Window):
         button("export", "Export", "Make copies for sharing (E)", lambda: Export(self), end=True)
         button("undo", "Undo", "Undo the last change (U)", self.undo_last, end=True)
         return self.bar
+
+    def crop_toolbar(self):
+        """Takes the place of the toolbar while cropping."""
+        self.crop_bar, self.shapes = Gtk.Box(spacing=2), []
+        self.crop_bar.get_style_context().add_class("bar")
+
+        def button(icon, text, tip, action, end=False):
+            widget = Gtk.Button()
+            widget.add(self.labelled(icon, text) if icon else Gtk.Label(label=text))
+            widget.set_can_focus(False)
+            widget.set_tooltip_text(tip)
+            widget.connect("clicked", lambda _: self.act(action))
+            (self.crop_bar.pack_end if end else self.crop_bar.pack_start)(widget, False, False, 0)
+            return widget
+        for i, (name, _) in enumerate(SHAPES):
+            self.shapes.append(button("crop" if i == 0 else "", name, "Crop to this shape (A for the next one)",
+                                      lambda i=i: self.set_shape(i)))
+        button("stars", "Save", "Save the crop (Enter)", lambda: self.end_crop(True), end=True)
+        button("rejected", "Cancel", "Leave the photo as it was (Esc)", lambda: self.end_crop(False), end=True)
+        button("undo", "Whole photo", "Start again from the whole photo (0)", self.whole_crop, end=True)
+        self.crop_bar.show_all()
+        self.crop_bar.set_no_show_all(True)
+        return self.crop_bar
 
     @staticmethod
     def labelled(icon, text):
@@ -1760,7 +1911,11 @@ class Window(Gtk.Window):
             label.set_text(f"{text} ▾")
         self.open_button.get_child().get_children()[1].set_text(self.folder.name or "/")
         self.open_button.set_tooltip_text(f"{self.folder}\nOpen another folder (O)")
-        self.bar.set_visible(self.info)
+        self.bar.set_visible(self.info and not self.cropping)
+        self.crop_bar.set_visible(bool(self.cropping))
+        for i, button in enumerate(self.shapes):
+            style = button.get_style_context()
+            (style.add_class if i == self.shape else style.remove_class)("on")
         self.area.queue_draw()
 
     @staticmethod
@@ -1979,11 +2134,28 @@ class Window(Gtk.Window):
         photos = self.targets()
         if not self.change([(photo, "rating", value) for photo in photos]):
             return
+        self.start_flash(photos, value)
+        done = {REJECT: "rejected", 0: "cleared", 1: "rated 1 star"}.get(value, f"rated {value} stars")
         if len(photos) > 1:
-            done = {REJECT: "rejected", 0: "cleared", 1: "rated 1 star"}.get(value, f"rated {value} stars")
             self.say(f"{count(len(photos))} {done}")
-        elif self.advance and photos[0] in self.shown:
+        elif photos and photos[0] not in self.shown:  # the filter hides it now, so say where it went
+            self.say(f"{photos[0].path.name} {done}")
+        elif self.advance:
             self.move(1)
+
+    def start_flash(self, photos, value):
+        """Show the new rating on the photos for a moment."""
+        flash = self.flash = {"photos": set(photos), "rating": value, "start": 0}  # it starts once it is drawn
+        asked = GLib.get_monotonic_time()
+
+        def step():
+            if self.flash is not flash:
+                return False  # a newer one took over
+            if GLib.get_monotonic_time() - (flash["start"] or asked + 2e6) > FLASH * 1e6:
+                self.flash = None
+            self.area.queue_draw()
+            return self.flash is not None
+        GLib.timeout_add(30, step)
 
     def turn(self, by):
         photos = self.targets()
@@ -2008,12 +2180,10 @@ class Window(Gtk.Window):
             self.set_view("single")
             self.cropping, self.shape = turn_box(photo.crop or WHOLE, photo.turn), 0
             self.unsay()
-            self.bar.set_sensitive(False)
 
     def end_crop(self, save):
         photo, box = self.current(), self.cropping
         self.cropping = self.grab = None
-        self.bar.set_sensitive(True)
         self.set_view(self.before_crop)
         if save:
             whole = max(box[0], box[1], 1 - box[2], 1 - box[3]) < 0.002
@@ -2289,7 +2459,9 @@ class Window(Gtk.Window):
             self.resize_grid(-1 if typed in ("minus", "KP_Subtract") else 1)
         elif plain == "a":
             self.advance = not self.advance
-            self.say("Auto-advance " + ("on" if self.advance else "off"))
+            self.settings["advance"] = self.advance
+            self.remember()
+            self.say("Rating moves to the next photo" if self.advance else "Rating stays on the same photo")
         elif plain == "i":
             self.info = not self.info
             if not self.info:
@@ -2545,6 +2717,7 @@ class Window(Gtk.Window):
         self.paint_photo(cr, photo, x + 4, y + 4, w - 8, h - label - 6, wants,
                          0.25 if photo.rating == REJECT else 1)
         self.paint_rating(cr, photo.rating, x + w / 2, y + h - label / 2, 5.5)
+        self.paint_flash(cr, photo, x, y, w, h - label)
 
     def key(self, photo, w, h):
         """What to load to show a photo this big. A crop needs a larger version of the whole."""
@@ -2652,13 +2825,16 @@ class Window(Gtk.Window):
                 if image <= view:
                     return (view - image) / 2
                 return min(0, max(view - image, view / 2 - center * image))
+            cr.save()
             cr.translate(round(offset(width, sw, self.center[0])),
                          round(offset(height, sh, self.center[1])))
             cr.scale(1 / k, 1 / k)
             self.place(cr, photo, full, photo.crop)
             cr.paint()
+            cr.restore()
         else:
             self.paint_photo(cr, photo, 0, 0, width, height, wants)
+        self.paint_flash(cr, photo, 0, 0, width, height)
         cr.restore()
         near = self.shown[self.cur + 1:self.cur + 4] + self.shown[max(0, self.cur - 1):self.cur]
         if self.zoom:
@@ -2673,6 +2849,31 @@ class Window(Gtk.Window):
             for i in order[:width // cell + 2]:
                 x = width / 2 + (i - self.cur - 0.5) * cell
                 self.paint_cell(cr, i, x + 2, height + 4, cell - 4, cell, wants)
+
+    def paint_flash(self, cr, photo, x, y, w, h):
+        """The rating a photo was just given, large, fading away."""
+        if not self.flash or photo not in self.flash["photos"]:
+            return
+        now, rating = GLib.get_monotonic_time(), self.flash["rating"]
+        self.flash["start"] = self.flash["start"] or now
+        left = FLASH - (now - self.flash["start"]) / 1e6
+        r = min(28, max(6, w / 20))
+        half, tall = max(1, rating) * r * 1.2 + r, r * 2  # the dark patch behind it
+        x, y = x + w / 2, y + h / 2
+        cr.push_group()
+        cr.set_source_rgba(0.05, 0.05, 0.05, 0.8)
+        for side, angle in ((1, -math.pi / 2), (-1, math.pi / 2)):
+            cr.arc(x + side * (half - tall / 2), y, tall, angle, angle + math.pi)
+        cr.fill()
+        if rating:
+            self.paint_rating(cr, rating, x, y, r)
+        else:
+            cr.set_source_rgb(*TEXT)
+            cr.set_line_width(2)
+            star_path(cr, x, y, r)
+            cr.stroke()
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(max(0, min(1, left / 0.4)))
 
     def paint_rating(self, cr, rating, x, y, r):
         if rating == REJECT:
@@ -2690,8 +2891,8 @@ class Window(Gtk.Window):
         cr.fill()
         y += BAR / 2
         if self.cropping:
-            return self.text(cr, f"Drag to crop   ·   Enter  save   ·   Esc  cancel   ·   A  shape: "
-                                 f"{SHAPES[self.shape][0].lower()}   ·   0  whole photo", 10, y, TEXT, 12)
+            return self.text(cr, "Drag the edges or corners   ·   Enter  save   ·   Esc  cancel   ·   "
+                                 "A  next shape   ·   0  whole photo", 10, y, TEXT, 12)
         photo = self.current()
         cr.save()
         cr.rectangle(0, height - BAR, width / 2 - 90, BAR)
@@ -2711,7 +2912,7 @@ class Window(Gtk.Window):
     @staticmethod
     def paint_cross(cr, x, y, r, color):
         cr.set_source_rgb(*color)
-        cr.set_line_width(2)
+        cr.set_line_width(max(2, r / 5))
         for d in (-1, 1):
             cr.move_to(x - r * 0.8, y - d * r * 0.8)
             cr.line_to(x + r * 0.8, y + d * r * 0.8)
@@ -2820,6 +3021,10 @@ TOOLS = {
                       "skipping what is already there. Only previews unless preview is false.", {
                           "source": text_field("A card from overview, or the full path of a folder. "
                                                "Can be left out if one card is plugged in"),
+                          "into": text_field("Put them all directly in this library folder, such as "
+                                             "2026-12/party. Without it they are sorted by date, as set in Options"),
+                          "event": text_field("Name of an event, such as Family Christmas. Puts them all in one "
+                                              "folder with that name, inside the month most of them are from"),
                           "tags": list_field("Tags for the new photos"),
                           "preview": {"type": "boolean", "description": "true by default. false does the import"}}, []),
     "export_photos": ("Make resized JPEG copies for sharing, in an export folder beside the photos. This is how to "
@@ -3217,13 +3422,16 @@ class Agent:
             raise Refused(f"There is no card or folder {name}. Use a full path")
         return path
 
-    def import_photos(self, source="", tags=(), preview=True):
+    def import_photos(self, source="", into="", event="", tags=(), preview=True):
+        into = into and self.inside(into)
+        if into and (into.exists() and not into.is_dir() or EXPORT in into.parts):
+            raise Refused("Photos can't be imported there")
         source, settings = self.source(source), load_settings()
         settings["tags"] = ", ".join(split_tags(",".join([settings["tags"], *tags])))
 
         def work(cancel, progress):
             progress("comparing with the library")
-            plan = ImportPlan(source, settings, cancel)
+            plan = ImportPlan(source, settings, cancel, into or None, event)
             if cancel.is_set():
                 return "Stopped before copying anything"
             folders = ", ".join(f"{n} to {self.name(folder)}" for folder, n in sorted(plan.folders.items()))

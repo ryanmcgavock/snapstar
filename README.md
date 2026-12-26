@@ -109,7 +109,7 @@ clickable. Double-click a photo to enlarge it, and again to zoom.
 | `X` | Reject |
 | `0` | Clear rating |
 | `U` | Undo |
-| `A` | Auto-advance on / off |
+| `A` | Move to the next photo after rating, or stay (the default) |
 | `T` | Add or remove tags |
 | `Shift` + `T` | Add the last tags again |
 | `D` | Edit creator and copyright |
@@ -144,10 +144,19 @@ is plugged in but not mounted is listed too, and is mounted when you pick it. Ph
 files and videos are copied into a folder per month by the date they were taken.
 The card is only read, and each copy is compared with its original.
 
-Options has other folder structures (such as year, day or camera), or you can
-write your own: `%Y/{camera}/%m` gives `2026/X100T/12`. It can also put the date
-and time in front of file names, and add your name, copyright and tags to
-new photos. Those go in the `.xmp` file beside each photo, never in the photo.
+Photos are sorted into your library, or you can pick the folder that is open or any
+other one, and they all go straight into it.
+
+Importing an event? Give it a name, and its photos get one folder inside the
+month, such as `2026-12/Family Christmas`. If they span two months, it goes in the
+one with the most photos.
+
+Options has other folder structures (such as year, day, camera or none), or you
+can write your own: `%Y/{camera}/%m` gives `2026/X100T/12`. It can also put the
+date and time in front of file names. New photos get your name and a copyright
+notice, such as `© 2026 Your Name`, plus any tags you like. Change or empty
+those in Options. They go in the `.xmp` file beside each photo, never in the
+photo.
 
 snapstar remembers what it has imported in `~/.local/share/snapstar`, so photos
 you have since moved to another drive are not imported again. It also skips
@@ -174,8 +183,9 @@ These are saved in the `.xmp` file and applied when showing and exporting a
 photo, so the photo itself never changes and "Back to the original" always works.
 
 Press `K` to crop the current photo. Drag the edges or corners, drag inside to
-move the box, or drag outside it to draw a new one. `A` or right-click picks a shape such as
-square or 4:5. `Enter` or a double-click saves, and `Esc` cancels.
+move the box, or drag outside it to draw a new one. The buttons at the top set a
+shape, such as square or 4:5, and so does `A`. `Enter` or a double-click saves,
+and `Esc` cancels.
 
 Other programs, including darktable, don't see these edits, except in exported
 copies. snapstar doesn't show edits made in darktable either.
@@ -224,7 +234,7 @@ If the app can't find it, use the full path that `which snapstar` prints.
 
 Things to ask for, cheapest first. These only need ratings, tags and dates:
 
-- **Import:** *Import my card, tag it all "holiday party" and add my copyright.*
+- **Import:** *Import my card as the event "Family Christmas" and tag it all "family".*
 - **Export:** *Resize my December picks for email, without the location.*
 - **Batch fixes:** *Turn everything tagged "sideways" to the left.*
 - **Find:** *Which 5-star photos did I take with the Ricoh last month?*

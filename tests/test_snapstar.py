@@ -21,6 +21,8 @@ _loader = importlib.machinery.SourceFileLoader(
     "snapstar", str(Path(__file__).resolve().parent.parent / "snapstar"))
 snapstar = importlib.util.module_from_spec(importlib.util.spec_from_loader("snapstar", _loader))
 _loader.exec_module(snapstar)
+_home = tempfile.TemporaryDirectory()  # so that no test can reach the real settings, history or cache
+snapstar.SETTINGS, snapstar.LOG, snapstar.CACHE = (Path(_home.name, n) for n in ("settings.json", "log.tsv", "cache"))
 
 DARKTABLE = """<?xml version="1.0" encoding="UTF-8"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
@@ -413,6 +415,10 @@ class Agents(TempDir):
         self.assertEqual(len(self.ratings()), 4)
         self.assertIn("2 photos imported", self.ask("import_photos", source=str(self.card), tags=["trip"], preview=False))
         self.assertTrue(self.ask("find_photos", folder="2026-12", tag="trip").startswith("2 photos"))
+        self.shot(self.card / "DCIM/7.jpg", 7)
+        self.assertIn("1 to 2026-12/party", self.ask("import_photos", source=str(self.card), into="2026-12/party"))
+        self.ask("import_photos", fails=True, source=str(self.card), into="../out")
+        (self.card / "DCIM/7.jpg").unlink()
         self.ask("change_photos", photos=["2026-12/0.jpg"], set_rating=5)
         self.assertIn("Would export 1 photo", self.ask("export_photos", preset="web", folder="2026-12", min_rating=3, preview=True))
         self.assertIn("1 exported", self.ask("export_photos", preset="web", folder="2026-12", min_rating=3))
@@ -485,7 +491,7 @@ class Importing(TempDir):
         self.log, snapstar.LOG = snapstar.LOG, self.dir / "log/imported.tsv"
         self.addCleanup(setattr, snapstar, "LOG", self.log)
         self.lib = self.dir / "library"
-        self.settings = snapstar.DEFAULTS | {"library": str(self.lib)}
+        self.settings = snapstar.DEFAULTS | {"library": str(self.lib), "creator": "", "copyright": ""}
         self.card = self.dir / "card"
 
     def shoot(self, name, when, camera="X100T", colour=0):
@@ -554,8 +560,64 @@ class Importing(TempDir):
         snapstar.ImportPlan(self.card, self.settings | {"creator": "Me"}).run()
         self.assertEqual(snapstar.read_rating(self.lib / "2026-12/A.JPG"), 5)
 
+    def test_no_second_month_folder(self):
+        when = snapstar.datetime(2026, 12, 5)
+        for dest, pattern, expected in (
+                ("/p", "%Y-%m", "/p/2026-12"), ("/p/2026-12", "%Y-%m", "/p/2026-12"),
+                ("/p/2026-11", "%Y-%m", "/p/2026-11/2026-12"), ("/p/2026-12", "", "/p/2026-12"),
+                ("/p/2026", "%Y/%Y-%m", "/p/2026/2026-12"), ("/p/2026/2026-12", "%Y/%Y-%m", "/p/2026/2026-12"),
+                ("/p/2026-12", "%Y-%m/{camera}", "/p/2026-12/X")):
+            self.assertEqual(str(snapstar.sorted_folder(Path(dest), pattern, when, "X")), expected)
+
+    def test_into_one_folder(self):
+        self.shoot("a.jpg", "2026:12:01 10:00:00")
+        self.shoot("b.jpg", "2026:11:01 10:00:00", colour=9)
+        party = self.dir / "elsewhere/party"
+        plan = snapstar.ImportPlan(self.card, self.settings, into=party)
+        total = len(plan.new)
+        self.assertEqual({dst.parent for _, dst, _ in plan.new}, {party})
+        self.assertEqual((plan.run(), total > 0), (total, True))
+        snapstar.LOG.unlink()  # found again by their contents, although outside the library
+        self.assertEqual(snapstar.ImportPlan(self.card, self.settings, into=party).new, [])
+        with self.assertRaises(ValueError):
+            snapstar.ImportPlan(self.card, self.settings, into=self.card / "DCIM")
+
+    def test_event(self):
+        self.shoot("a.jpg", "2026:12:31 23:00:00")
+        self.shoot("b.jpg", "2026:12:31 23:50:00", colour=5)
+        self.shoot("c.jpg", "2027:01:01 00:10:00", colour=9)
+        plan = snapstar.ImportPlan(self.card, self.settings, event=" New/Year. ")
+        self.assertEqual(dict(plan.folders), {self.lib / "2026-12/New-Year": 3})
+        plan.arrange("")
+        self.assertEqual(len(plan.folders), 2)
+        with self.assertRaises(ValueError):
+            plan.arrange("Export")
+        plan.arrange("Party")
+        plan.run()
+        self.assertEqual(self.tree(), [f"2026-12/Party/{n}.jpg" for n in "abc"])
+        self.shoot("d.jpg", "2026:12:30 10:00:00", colour=20)  # more of it later, straight into its folder
+        plan = snapstar.ImportPlan(self.card, self.settings, into=self.lib / "2026-12/Party", event="Party")
+        self.assertEqual(dict(plan.folders), {self.lib / "2026-12/Party": 1})
+
+    def test_credit_on_import(self):
+        self.assertEqual(snapstar.fill_in("© {year} {creator}", 2026, "Ann"), "© 2026 Ann")
+        self.assertEqual(snapstar.fill_in("© {year} {creator}", 2026, ""), "")
+        self.shoot("a.jpg", "2019:12:01 10:00:00")
+        plan = snapstar.ImportPlan(self.card, self.settings | {"creator": "Ann", "copyright": "© {year} {creator}"})
+        plan.run()
+        photo = snapstar.Photo(plan.new[0][1])
+        self.assertEqual((photo.creator, photo.copyright), ("Ann", "© 2019 Ann"))
+
+    def test_old_empty_credit_gets_defaults(self):
+        snapstar.SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+        snapstar.SETTINGS.write_text('{"creator": "Me", "copyright": ""}')
+        now = snapstar.load_settings()
+        self.assertEqual((now["creator"], now["copyright"]), ("Me", "© {year} {creator}"))
+        snapstar.save_settings(now | {"copyright": ""})  # emptied on purpose, so it stays empty
+        self.assertEqual(snapstar.load_settings()["copyright"], "")
+
     def test_bad_structures(self):
-        for pattern in ("", "/", "../%Y", "a/../b"):
+        for pattern in ("/", "../%Y", "a/../b"):
             with self.assertRaises(ValueError):
                 snapstar.subfolder(pattern, snapstar.datetime.now(), "")
         self.assertEqual(str(snapstar.subfolder("/%Y", snapstar.datetime(2026, 1, 1), "")), "2026")
